@@ -48,8 +48,9 @@ public sealed class BackgroundProtectionRunner
         var monitors = monitoredDirectories.Select(directory => new DownloadMonitor(
             directory,
             pollingInterval,
-            reconcileExistingOnStart: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath),
-            maxStartupReconciliationFiles: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath) ? 20_000 : 2_000)).ToArray();
+            reconcileExistingOnStart: true,
+            maxStartupReconciliationFiles: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath) ? 20_000 : 2_000,
+            includeSubdirectories: true)).ToArray();
         var scanQueue = Channel.CreateBounded<DownloadReadyEventArgs>(new BoundedChannelOptions(256)
         {
             FullMode = BoundedChannelFullMode.Wait,
@@ -73,7 +74,7 @@ public sealed class BackgroundProtectionRunner
             scanWorker = ProcessScanQueueAsync(scanQueue.Reader, linkedCancellation.Token);
             clamAvUpdateWorker = UpdateClamAvPeriodicallyAsync(linkedCancellation.Token);
             foreach (var monitor in monitors) monitor.Start();
-            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; dossiers surveillés : {string.Join("; ", monitoredDirectories)}. Le contrôle initial porte sur Téléchargements uniquement.");
+            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; arborescences surveillées : {string.Join("; ", monitoredDirectories)}. Le contrôle initial récursif porte sur Téléchargements (limite de 20 000 fichiers).");
             if (WindowsCredentialStore.TryRead(out var apiKey))
                 await TryUpdateFeedAsync(apiKey, feed, linkedCancellation.Token);
             else

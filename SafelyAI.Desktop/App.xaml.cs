@@ -16,6 +16,7 @@ public partial class App : Application
             try { await new BackgroundProtectionRunner().RunAsync(); }
             catch (Exception exception)
             {
+                Environment.ExitCode = 1;
                 try
                 {
                     var logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafelyAI", "Logs");

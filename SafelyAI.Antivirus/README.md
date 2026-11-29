@@ -1,11 +1,12 @@
 # SafelyAI.Antivirus
 
-Moteur local de démonstration raccordé à l’application WPF.
+Moteur local de détection raccordé à l’application WPF; la protection en arrière-plan reste une surveillance en espace utilisateur, sans filtre noyau.
 
 - Scan rapide des dossiers Bureau, Téléchargements, Documents et du dossier temporaire.
 - Scan complet des volumes fixes; scan personnalisé d’un dossier choisi.
 - Lecture seule, calcul SHA-256, annulation et saut des fichiers trop volumineux, verrouillés ou inaccessibles.
 - Détection en flux du motif de test inoffensif EICAR dans le contenu brut et les entrées ZIP, même si le fichier contient des octets supplémentaires; EICAR sert uniquement à vérifier la chaîne de détection et ne prouve pas la capacité à détecter des familles réelles de malware.
+- Le guard est activable depuis les paramètres. À l’activation, SAFELY AI l’enregistre au démarrage de la session Windows et dans le Planificateur de tâches, qui réessaie jusqu’à trois fois à une minute d’intervalle après une sortie en erreur. Il surveille récursivement Bureau, Documents, Téléchargements et Temp, avec un contrôle initial plafonné à 20 000 fichiers dans Téléchargements et 2 000 par autre arborescence; les liens de répertoire sont ignorés et les débordements sont journalisés.
 - Si ClamAV est installé dans Program Files\ClamAV, placé à côté de SAFELY AI sous ClamAV, ou téléchargé et extrait dans artifacts/downloads, les analyses locales à la demande et le guard exécutent aussi clamscan.exe en lecture seule. FreshClam démarre avec la protection en arrière-plan et lors d’un scan à la demande; il tente une mise à jour si la base a plus de 6 heures. Pour le paquet du dépôt, la base est stockée à côté de clamscan.exe; pour une installation système, elle va dans %LOCALAPPDATA%\SafelyAI\ClamAV. Le guard met automatiquement en quarantaine les détections ClamAV et les matches SHA-256 exacts; le scan manuel ne prend pas d’action destructive. Le premier téléchargement peut durer et reste annulable. En cas d’échec, le rapport le signale et le scan SAFELY AI reste disponible. La mise à jour lorsque l’application et son guard sont arrêtés reste à faire.
 - Pour les conteneurs ZIP (dont les formats bureautiques basés sur ZIP), contrôle des SHA-256 de leurs entrées sans extraction ni exécution; limites de 4 096 entrées, 32 Mio par entrée et 128 Mio décompressés par archive. Les archives qui dépassent ces limites ou sont illisibles sont signalées comme partiellement inspectées.
 - Base locale persistante de signatures SHA-256 dans `%LOCALAPPDATA%\\SafelyAI\\Signatures\\signatures.json`; EICAR est intégré comme test inoffensif. L’utilisateur peut ajouter une empreinte confirmée depuis la liste des indicateurs.

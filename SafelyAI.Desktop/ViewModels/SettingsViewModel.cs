@@ -82,7 +82,7 @@ public class SettingsViewModel : ObservableObject
         {
             UserBackgroundProtectionStartup.EnableAndStart();
             IsBackgroundProtectionEnabled = true;
-            BackgroundProtectionStatus = "Activée. L’agent contrôle jusqu’à 20 000 fichiers de premier niveau déjà présents dans Téléchargements et surveille les nouveaux fichiers de premier niveau du Bureau, Documents, Téléchargements et Temp. Les matches SHA-256 et détections ClamAV confirmées sont mis en quarantaine automatiquement lorsque les signatures sont disponibles.";
+            BackgroundProtectionStatus = "Activée. L’agent surveille récursivement Bureau, Documents, Téléchargements et Temp. Il contrôle au démarrage jusqu’à 20 000 fichiers de Téléchargements et 2 000 dans chaque autre dossier. Les matches SHA-256 et détections ClamAV confirmées sont mis en quarantaine automatiquement lorsque les signatures sont disponibles.";
             _session.AddNotification("Protection en arrière-plan activée", "L’agent démarre maintenant et à l’ouverture de votre session Windows. Il surveille certains dossiers de votre compte, fonctionne en mode utilisateur et ne bloque pas avant exécution.", "Information");
         }
         catch (Exception exception)
