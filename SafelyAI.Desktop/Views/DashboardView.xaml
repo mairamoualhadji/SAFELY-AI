@@ -37,7 +37,7 @@
             <Button Style="{StaticResource SecondaryButton}" Content="▧  Choisir un dossier" Command="{Binding CustomScanCommand}" IsEnabled="{Binding CanStartScan}"/>
             <Button Style="{StaticResource SecondaryButton}" Content="Annuler" Command="{Binding CancelScanCommand}" IsEnabled="{Binding IsBusy}"/>
           </StackPanel>
-          <ProgressBar Value="{Binding Progress}" IsIndeterminate="{Binding IsBusy}" Height="5" Margin="0,17,0,7" Foreground="{DynamicResource AccentBrush}" Background="{DynamicResource BorderBrush2}" BorderThickness="0"/>
+          <ProgressBar Value="{Binding Progress, Mode=OneWay}" IsIndeterminate="{Binding IsBusy, Mode=OneWay}" Height="5" Margin="0,17,0,7" Foreground="{DynamicResource AccentBrush}" Background="{DynamicResource BorderBrush2}" BorderThickness="0"/>
           <TextBlock Text="{Binding ScanMessage}" Foreground="{DynamicResource MutedBrush}" FontSize="11" TextWrapping="Wrap"/>
         </StackPanel>
       </Border>
