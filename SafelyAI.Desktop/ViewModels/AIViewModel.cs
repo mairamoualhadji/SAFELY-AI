@@ -1,3 +1,4 @@
+using System.IO;
 using System.Collections.ObjectModel;
 using Microsoft.Win32;
 using SafelyAI.Desktop.Helpers;
