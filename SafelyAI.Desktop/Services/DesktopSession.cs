@@ -5,6 +5,9 @@ using SafelyAI.Desktop.Models;
 using SafelyAI.Antivirus.FileScanner;
 using SafelyAI.Antivirus.RansomwareProtection;
 using SafelyAI.Antivirus.Quarantine;
+using SafelyAI.AI;
+using SafelyAI.AI.Conversation;
+using SafelyAI.AI.FileAnalysis;
 
 namespace SafelyAI.Desktop.Services;
 
@@ -16,6 +19,7 @@ public sealed record DesktopNotification(string Title, string Message, string Le
 public sealed class DesktopSession : ObservableObject
 {
     private readonly IScanService _scanner = new AntivirusScanService();
+    public AIEngine AI { get; } = new();
     private readonly QuarantineManager _quarantine = new();
     private readonly FileBackupManager _backups = new();
     private readonly ScanHistoryStore _scanHistoryStore = new();
@@ -77,7 +81,27 @@ public sealed class DesktopSession : ObservableObject
         LastScan = ScanHistory.FirstOrDefault();
         foreach (var item in _fileChangeHistoryStore.Read()) FileChanges.Add(new(item.Path, item.ChangeType, item.OccurredAt));
         AddNotification("Protection locale prête", "La détection locale inclut le fichier de test EICAR. Ajoutez vos signatures SHA-256 approuvées au fichier local de signatures.", "Information");
+        AddActivity("IA locale", $"Assistant {AI.Options.Model} prêt", "Les réponses utilisent Ollama localement quand le service est disponible.");
     }
+
+    public async Task<AssistantReply> AskSecurityAssistantAsync(string question, CancellationToken cancellationToken = default)
+    {
+        var context = $"Dernier scan : {(LastScan is null ? "aucun" : $"{LastScan.Type}, {LastScan.FilesScanned} fichiers, {LastScan.ThreatsFound} indicateur(s)")}\\n" +
+                      $"Indicateurs actifs dans l’interface : {Threats.Count}\\n" +
+                      $"Mode de protection : {ProtectionMode}";
+        var reply = await AI.Assistant.AskAsync(question, context, cancellationToken);
+        AddActivity("IA locale", "Question de sécurité traitée", reply.UsedLocalModel ? "Réponse générée par Ollama local." : "Réponse hors ligne de secours.");
+        return reply;
+    }
+
+    public Task<FileAnalysisResult> AnalyzeFileWithAIAsync(string path, CancellationToken cancellationToken = default) =>
+        AI.FileAnalysis.AnalyzeAsync(path, cancellationToken);
+
+    public Task<bool> IsOllamaAvailableAsync(CancellationToken cancellationToken = default) =>
+        AI.Ollama.IsAvailableAsync(cancellationToken);
+
+    public async Task<bool> IsAIModelInstalledAsync(CancellationToken cancellationToken = default) =>
+        await AI.Models.IsModelInstalledAsync(AI.Options.Model, cancellationToken);
 
     public async Task<ScanHistoryEntry?> RunScanAsync(ScanType type, string? path = null)
     {
@@ -269,6 +293,7 @@ public sealed class DesktopSession : ObservableObject
     public void Dispose()
     {
         _downloadMonitor?.Dispose(); _fileBehaviorMonitor?.Dispose();
+        try { AI.SaveLearningModel(); } catch { }
     }
 }
 

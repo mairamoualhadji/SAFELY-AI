@@ -19,5 +19,7 @@ dotnet run --project SafelyAI.Desktop\SafelyAI.Desktop.csproj
 - Analyse heuristique locale des URL et téléchargements. Elle ne remplace pas une base de réputation ni un moteur antivirus.
 - Nettoyage temporaire avec aperçu des fichiers, sélection explicite et confirmation avant suppression.
 - Notifications de session et export des rapports en texte.
+- Page Assistant IA reliée à `SafelyAI.AI` : questions de sécurité, analyse intelligente d’un fichier et réponses Ollama locales avec le modèle `qwen2.5:7b`.
+- Si Ollama ou le modèle local est indisponible, l’assistant utilise une réponse hors ligne de secours et l’interface l’indique explicitement.
 
 Le scanner local est raccordé à la vue Antivirus. La surveillance des téléchargements et d’un dossier s’active explicitement depuis cette page; les autres protections permanentes ne sont pas activées par ce prototype.
