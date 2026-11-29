@@ -23,7 +23,7 @@ public class DashboardViewModel : ObservableObject
     private readonly DispatcherTimer _defenderRefreshTimer;
     private DefenderProtectionStatus _defenderStatus = DefenderProtectionStatus.Unavailable("Lecture de l’état de Microsoft Defender…");
     private bool _isDefenderScanRunning;
-    private string _defenderScanStatus = "Les analyses principales utilisent Microsoft Defender.";
+    private string _defenderScanStatus = "Les analyses Defender sont disponibles comme seconde couche Windows.";
     private bool _isRefreshingDefender;
     public DefenderProtectionStatus DefenderStatus { get => _defenderStatus; private set { if (Set(ref _defenderStatus, value)) { OnPropertyChanged(nameof(DefenderStatusLabel)); OnPropertyChanged(nameof(DefenderSignatureLabel)); OnPropertyChanged(nameof(Status)); } } }
     public string DefenderStatusLabel => !DefenderStatus.Available ? "État de Sécurité Windows indisponible"
@@ -55,17 +55,15 @@ public class DashboardViewModel : ObservableObject
     public DashboardViewModel(DesktopSession session)
     {
         Session = session;
-        // The dashboard's primary actions use the Windows antivirus engine. The local
-        // supplemental scanner remains available from the Antivirus page.
-        QuickScanCommand = new(_ => _ = RunDefenderScanAsync(ScanType.Quick));
-        FullScanCommand = new(_ => _ = RunDefenderScanAsync(ScanType.Full));
-        CustomScanCommand = new(_ => ChooseFolderAndRun());
+        QuickScanCommand = new(_ => _ = Session.RunScanAsync(ScanType.Quick));
+        FullScanCommand = new(_ => _ = Session.RunScanAsync(ScanType.Full));
+        CustomScanCommand = new(_ => ChooseLocalFolderAndRun());
         CancelScanCommand = new(_ => Session.CancelScan());
         RefreshDefenderCommand = new(_ => _ = RefreshDefenderStatusAsync());
         OpenWindowsSecurityCommand = new(_ => OpenWindowsSecurity());
-        DefenderQuickScanCommand = QuickScanCommand;
-        DefenderFullScanCommand = FullScanCommand;
-        DefenderCustomScanCommand = CustomScanCommand;
+        DefenderQuickScanCommand = new(_ => _ = RunDefenderScanAsync(ScanType.Quick));
+        DefenderFullScanCommand = new(_ => _ = RunDefenderScanAsync(ScanType.Full));
+        DefenderCustomScanCommand = new(_ => ChooseDefenderFolderAndRun());
         Session.Threats.CollectionChanged += (_, _) => OnPropertyChanged(nameof(Status));
         Session.PropertyChanged += (_, e) =>
         {
@@ -101,7 +99,13 @@ public class DashboardViewModel : ObservableObject
         catch (Exception ex) { Session.AddNotification("Sécurité Windows indisponible", ex.Message, "Avertissement"); }
     }
 
-    private void ChooseFolderAndRun()
+    private void ChooseLocalFolderAndRun()
+    {
+        var dialog = new OpenFolderDialog { Title = "Choisir un dossier pour l’analyse locale SAFELY AI", Multiselect = false };
+        if (dialog.ShowDialog() == true) _ = Session.RunScanAsync(ScanType.Custom, dialog.FolderName);
+    }
+
+    private void ChooseDefenderFolderAndRun()
     {
         var dialog = new OpenFolderDialog { Title = "Choisir un dossier à analyser avec Microsoft Defender", Multiselect = false };
         if (dialog.ShowDialog() == true) _ = RunDefenderScanAsync(ScanType.Custom, dialog.FolderName);

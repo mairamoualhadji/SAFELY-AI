@@ -4,18 +4,24 @@ namespace SafelyAI.Antivirus.FileScanner;
 
 public sealed record DownloadReadyEventArgs(string Path, DateTime DetectedAt, bool IsReconciliation);
 
-/// <summary>Opt-in watcher for top-level files in the user's Downloads folder; reconciles up to 20,000 files on start and emits only after sizes settle.</summary>
+/// <summary>Opt-in watcher for top-level files in one user folder; optionally reconciles existing files and emits only after sizes settle.</summary>
 public sealed class DownloadMonitor : IDisposable
 {
-    private const int MaxStartupReconciliationFiles = 20_000;
+    private const int MaxReadyFilesPerCheck = 8;
     private readonly FileSystemWatcher _watcher;
     private readonly ConcurrentDictionary<string, (long Length, int StableChecks, bool IsReconciliation)> _pending = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _timer;
+    private readonly bool _reconcileExistingOnStart;
+    private readonly int _maxStartupReconciliationFiles;
     private int _checking;
     public event EventHandler<DownloadReadyEventArgs>? DownloadReady;
     public event Action<string>? MonitoringError;
-    public DownloadMonitor(string? directory = null, TimeSpan? pollingInterval = null)
+    public DownloadMonitor(string? directory = null, TimeSpan? pollingInterval = null,
+        bool reconcileExistingOnStart = true, int maxStartupReconciliationFiles = 20_000)
     {
+        if (maxStartupReconciliationFiles < 1) throw new ArgumentOutOfRangeException(nameof(maxStartupReconciliationFiles));
+        _reconcileExistingOnStart = reconcileExistingOnStart;
+        _maxStartupReconciliationFiles = maxStartupReconciliationFiles;
         var downloads = directory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
         if (!Directory.Exists(downloads)) Directory.CreateDirectory(downloads);
         _watcher = new FileSystemWatcher(downloads) { IncludeSubdirectories = false, InternalBufferSize = 32 * 1024, NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite, EnableRaisingEvents = false };
@@ -27,14 +33,15 @@ public sealed class DownloadMonitor : IDisposable
     public void Start()
     {
         _watcher.EnableRaisingEvents = true;
+        if (!_reconcileExistingOnStart) return;
         try
         {
             int queued = 0;
             foreach (var path in Directory.EnumerateFiles(_watcher.Path))
             {
-                if (queued == MaxStartupReconciliationFiles)
+                if (queued == _maxStartupReconciliationFiles)
                 {
-                    MonitoringError?.Invoke($"Le dossier Téléchargements contient plus de {MaxStartupReconciliationFiles:N0} fichiers; le contrôle initial est partiel.");
+                    MonitoringError?.Invoke($"Le dossier surveillé contient plus de {_maxStartupReconciliationFiles:N0} fichiers; le contrôle initial est partiel.");
                     break;
                 }
 
@@ -47,7 +54,7 @@ public sealed class DownloadMonitor : IDisposable
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            MonitoringError?.Invoke($"Le contrôle initial de Téléchargements a échoué : {exception.Message}");
+            MonitoringError?.Invoke($"Le contrôle initial du dossier surveillé a échoué : {exception.Message}");
         }
     }
     public void Stop() => _watcher.EnableRaisingEvents = false;
@@ -68,9 +75,9 @@ public sealed class DownloadMonitor : IDisposable
             int queued = 0;
             foreach (var path in Directory.EnumerateFiles(_watcher.Path))
             {
-                if (queued == MaxStartupReconciliationFiles)
+                if (queued == _maxStartupReconciliationFiles)
                 {
-                    MonitoringError?.Invoke($"Windows a perdu des événements du dossier Téléchargements. Le dossier contient plus de {MaxStartupReconciliationFiles:N0} fichiers; la resynchronisation est partielle et la surveillance doit être vérifiée.");
+                    MonitoringError?.Invoke($"Windows a perdu des événements du dossier surveillé. Il contient plus de {_maxStartupReconciliationFiles:N0} fichiers; la resynchronisation est partielle et la surveillance doit être vérifiée.");
                     return;
                 }
                 Queue(path, isReconciliation: true); queued++;
@@ -87,8 +94,10 @@ public sealed class DownloadMonitor : IDisposable
         if (Interlocked.Exchange(ref _checking, 1) != 0) return;
         try
         {
+            var emitted = 0;
             foreach (var pair in _pending.ToArray())
             {
+                if (emitted >= MaxReadyFilesPerCheck) break;
                 try
                 {
                     if (!File.Exists(pair.Key)) { _pending.TryRemove(pair.Key, out _); continue; }
@@ -97,7 +106,10 @@ public sealed class DownloadMonitor : IDisposable
                     if (stable >= 2)
                     {
                         if (_pending.TryRemove(pair.Key, out var removed))
+                        {
                             DownloadReady?.Invoke(this, new(pair.Key, DateTime.Now, removed.IsReconciliation));
+                            emitted++;
+                        }
                     }
                     else _pending[pair.Key] = (length, stable, pair.Value.IsReconciliation);
                 }

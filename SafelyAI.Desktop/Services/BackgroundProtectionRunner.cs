@@ -1,5 +1,6 @@
 using System.Text;
 using System.IO;
+using System.Threading.Channels;
 using SafelyAI.Antivirus.FileScanner;
 using SafelyAI.Antivirus.Quarantine;
 using SafelyAI.Antivirus.SignatureEngine;
@@ -33,19 +34,46 @@ public sealed class BackgroundProtectionRunner
         var stopWait = ThreadPool.RegisterWaitForSingleObject(stopEvent, (_, _) => linkedCancellation.Cancel(), null, Timeout.Infinite, true);
         var signatures = new SignatureDatabase();
         var scanner = new FileScannerService(signatures);
-        var defender = new MicrosoftDefenderService();
+        var clamAvScanner = new ClamAvScanEngine();
         var quarantine = new QuarantineManager();
         var threatHistory = new ThreatHistoryStore();
         using var feed = new MalwareBazaarSignatureFeed(signatures);
-        using var monitor = new DownloadMonitor(_downloads, GetPollingInterval(AppPreferencesStore.Load().ProtectionMode));
-        using var scanLock = new SemaphoreSlim(1, 1);
+        var pollingInterval = GetPollingInterval(AppPreferencesStore.Load().ProtectionMode);
+        var downloadsPath = Path.GetFullPath(_downloads);
+        var monitoredDirectories = ScanScopes.Quick()
+            .Where(Directory.Exists)
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var monitors = monitoredDirectories.Select(directory => new DownloadMonitor(
+            directory,
+            pollingInterval,
+            reconcileExistingOnStart: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath),
+            maxStartupReconciliationFiles: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath) ? 20_000 : 2_000)).ToArray();
+        var scanQueue = Channel.CreateBounded<DownloadReadyEventArgs>(new BoundedChannelOptions(256)
+        {
+            FullMode = BoundedChannelFullMode.Wait,
+            SingleReader = true,
+            SingleWriter = false
+        });
 
-        monitor.MonitoringError += message => WriteLog("WARN", message);
-        monitor.DownloadReady += (_, item) => _ = ScanAndRespondAsync(item.Path, item.IsReconciliation);
+        foreach (var monitor in monitors)
+        {
+            monitor.MonitoringError += message => WriteLog("WARN", message);
+            monitor.DownloadReady += (_, item) =>
+            {
+                if (!scanQueue.Writer.TryWrite(item))
+                    WriteLog("ERROR", $"File d’analyse pleine; fichier non traité automatiquement : {item.Path}. Relancez une analyse locale du dossier.");
+            };
+        }
+        Task? scanWorker = null;
+        Task? clamAvUpdateWorker = null;
         try
         {
-            monitor.Start();
-            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; dossier surveillé : {_downloads}.");
+            scanWorker = ProcessScanQueueAsync(scanQueue.Reader, linkedCancellation.Token);
+            clamAvUpdateWorker = UpdateClamAvPeriodicallyAsync(linkedCancellation.Token);
+            foreach (var monitor in monitors) monitor.Start();
+            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; dossiers surveillés : {string.Join("; ", monitoredDirectories)}. Le contrôle initial porte sur Téléchargements uniquement.");
             if (WindowsCredentialStore.TryRead(out var apiKey))
                 await TryUpdateFeedAsync(apiKey, feed, linkedCancellation.Token);
             else
@@ -62,7 +90,23 @@ public sealed class BackgroundProtectionRunner
         finally
         {
             stopWait.Unregister(null);
-            monitor.Stop();
+            foreach (var monitor in monitors)
+            {
+                monitor.Stop();
+                monitor.Dispose();
+            }
+            scanQueue.Writer.TryComplete();
+            linkedCancellation.Cancel();
+            if (scanWorker is not null)
+            {
+                try { await scanWorker; }
+                catch (OperationCanceledException) { }
+            }
+            if (clamAvUpdateWorker is not null)
+            {
+                try { await clamAvUpdateWorker; }
+                catch (OperationCanceledException) { }
+            }
             WriteLog("INFO", "Protection en arrière-plan arrêtée.");
         }
 
@@ -70,57 +114,65 @@ public sealed class BackgroundProtectionRunner
         {
             try
             {
-                await scanLock.WaitAsync(linkedCancellation.Token);
-                try
+                if (!File.Exists(path)) return;
+                var result = await scanner.ScanAsync([path], cancellationToken: linkedCancellation.Token);
+                var findings = result.Threats.ToList();
+                if (ClamAvScanEngine.FindInstalledScanner() is not null)
                 {
-                    if (!File.Exists(path)) return;
-                    if (!isReconciliation)
-                    {
-                        var defenderResult = await defender.RunBackgroundFileScanAsync(path, linkedCancellation.Token);
-                        if (defenderResult.Outcome == DefenderScanOutcome.Completed)
-                            WriteLog("INFO", $"Commande de scan personnalisé Microsoft Defender terminée pour {path}; vérifiez Sécurité Windows pour le verdict.");
-                        else
-                            WriteLog("WARN", $"Scan Defender non réalisé pour {path}; le scanner SAFELY AI continue. {defenderResult.Message}");
-                    }
+                    var clamResult = await clamAvScanner.ScanAsync([path], linkedCancellation.Token);
+                    if (!clamResult.Completed)
+                        WriteLog("WARN", $"Analyse ClamAV incomplète pour {path} : {clamResult.Message}");
 
-                    if (!File.Exists(path))
+                    foreach (var detection in clamResult.Detections)
                     {
-                        WriteLog("INFO", $"Le fichier a disparu après la demande de scan Defender : {path}; consultez Sécurité Windows pour voir si une action a été appliquée.");
-                        return;
-                    }
+                        if (!File.Exists(detection.Path)) continue;
+                        await using var stream = new FileStream(detection.Path, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                        var hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(stream, linkedCancellation.Token));
+                        if (findings.Any(item => StringComparer.OrdinalIgnoreCase.Equals(item.Sha256, hash)
+                            && StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(item.Path), Path.GetFullPath(detection.Path))))
+                            continue;
 
-                    var result = await scanner.ScanAsync([path], cancellationToken: linkedCancellation.Token);
-                    if (result.Threats.Count == 0)
-                    {
-                        WriteLog("INFO", $"Téléchargement analysé : {path}; aucun match SHA-256, {result.SkippedFiles} fichier(s) ignoré(s).");
-                        return;
+                        findings.Add(new FileThreat(detection.SignatureName, detection.Path, hash, FileThreatSeverity.High,
+                            "Détection ClamAV confirmée; le fichier est isolé automatiquement par le guard SAFELY AI.", DateTime.Now));
                     }
-
-                    foreach (var finding in result.Threats)
-                    {
-                        try { threatHistory.RecordDetection(finding); }
-                        catch (Exception exception) { WriteLog("WARN", $"Historique de détection indisponible : {finding.Name}; {exception.Message}"); }
-
-                        if (finding.Severity != FileThreatSeverity.High) continue;
-                        try
-                        {
-                            var isolated = quarantine.Quarantine(finding.Path, finding.Sha256);
-                            try { threatHistory.SetStatus(finding.Sha256, finding.Path, "En quarantaine"); }
-                            catch (Exception exception) { WriteLog("WARN", $"État de quarantaine non enregistré dans l’historique : {finding.Name}; {exception.Message}"); }
-                            WriteLog("ALERT", $"Match SHA-256 exact isolé : {finding.Name}; fichier {isolated.Name}; id quarantaine {isolated.Id}; SHA-256 {finding.Sha256}.");
-                        }
-                        catch (Exception exception)
-                        {
-                            WriteLog("CRITICAL", $"Match SHA-256 exact détecté mais isolement impossible : {finding.Path}; {exception.Message}");
-                        }
-                    }
-                    foreach (var finding in result.Threats.Where(item => item.Severity != FileThreatSeverity.High))
-                        WriteLog("WARN", $"Indicateur heuristique à vérifier : {finding.Name}; {finding.Path}; {finding.Details}");
                 }
-                finally { scanLock.Release(); }
+
+                if (findings.Count == 0)
+                {
+                    WriteLog("INFO", $"Fichier analysé{(isReconciliation ? " lors du contrôle initial" : " après détection d’un changement")}: {path}; aucune menace confirmée, {result.SkippedFiles} fichier(s) ignoré(s).");
+                    return;
+                }
+
+                foreach (var finding in findings)
+                {
+                    try { threatHistory.RecordDetection(finding); }
+                    catch (Exception exception) { WriteLog("WARN", $"Historique de détection indisponible : {finding.Name}; {exception.Message}"); }
+
+                    if (finding.Severity != FileThreatSeverity.High) continue;
+                    try
+                    {
+                        var isolated = quarantine.Quarantine(finding.Path, finding.Sha256);
+                        try { threatHistory.SetStatus(finding.Sha256, finding.Path, "En quarantaine"); }
+                        catch (Exception exception) { WriteLog("WARN", $"État de quarantaine non enregistré dans l’historique : {finding.Name}; {exception.Message}"); }
+                        WriteLog("ALERT", $"Match SHA-256 exact isolé : {finding.Name}; fichier {isolated.Name}; id quarantaine {isolated.Id}; SHA-256 {finding.Sha256}.");
+                    }
+                    catch (Exception exception)
+                    {
+                        WriteLog("CRITICAL", $"Match SHA-256 exact détecté mais isolement impossible : {finding.Path}; {exception.Message}");
+                    }
+                }
+                foreach (var finding in result.Threats.Where(item => item.Severity != FileThreatSeverity.High))
+                    WriteLog("WARN", $"Indicateur heuristique à vérifier : {finding.Name}; {finding.Path}; {finding.Details}");
             }
             catch (OperationCanceledException) { }
             catch (Exception exception) { WriteLog("ERROR", $"Analyse du téléchargement impossible : {path}; {exception.Message}"); }
+        }
+
+        async Task ProcessScanQueueAsync(ChannelReader<DownloadReadyEventArgs> reader, CancellationToken token)
+        {
+            await foreach (var item in reader.ReadAllAsync(token))
+                await ScanAndRespondAsync(item.Path, item.IsReconciliation);
         }
     }
 
@@ -133,6 +185,26 @@ public sealed class BackgroundProtectionRunner
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception) { WriteLog("WARN", $"Mise à jour du flux échouée; la base locale précédente est conservée : {exception.Message}"); }
+    }
+
+    private async Task UpdateClamAvPeriodicallyAsync(CancellationToken cancellationToken)
+    {
+        var updater = new ClamAvSignatureUpdater();
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                var result = await updater.UpdateIfDueAsync(cancellationToken);
+                WriteLog(result.Updated ? "INFO" : "WARN", result.Message);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception exception)
+            {
+                WriteLog("WARN", $"Mise à jour FreshClam impossible; la base existante reste en place : {exception.Message}");
+            }
+
+            await Task.Delay(TimeSpan.FromHours(6), cancellationToken);
+        }
     }
 
     private static TimeSpan GetPollingInterval(string? protectionMode) => protectionMode switch

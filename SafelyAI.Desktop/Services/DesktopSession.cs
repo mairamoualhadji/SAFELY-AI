@@ -123,8 +123,10 @@ public sealed class DesktopSession : ObservableObject
             LastScan = entry;
             ScanProgress = 100;
             ScanStatus = $"Terminée · {result.FilesScanned:N0} fichier(s) analysé(s) · {result.ThreatsFound} indicateur(s) · {result.SkippedFiles} ignoré(s)";
-            AddActivity("Analyse", "Analyse locale terminée", $"{result.FilesScanned:N0} fichiers · {result.ThreatsFound} indicateur(s) · {result.BytesScanned / 1_000_000d:0.0} Mo lus");
-            AddNotification("Analyse terminée", $"{ScanLabel(type)} : {result.FilesScanned:N0} fichier(s), {result.ThreatsFound} indicateur(s).", result.ThreatsFound > 0 ? "Avertissement" : "Information");
+            if (!string.IsNullOrWhiteSpace(result.EngineStatus)) ScanStatus += $" · {result.EngineStatus}";
+            var engineStatus = string.IsNullOrWhiteSpace(result.EngineStatus) ? "" : $" · {result.EngineStatus}";
+            AddActivity("Analyse", "Analyse locale terminée", $"{result.FilesScanned:N0} fichiers · {result.ThreatsFound} indicateur(s) · {result.BytesScanned / 1_000_000d:0.0} Mo lus{engineStatus}");
+            AddNotification("Analyse terminée", $"{ScanLabel(type)} : {result.FilesScanned:N0} fichier(s), {result.ThreatsFound} indicateur(s).{engineStatus}", result.ThreatsFound > 0 ? "Avertissement" : "Information");
             return entry;
         }
         catch (OperationCanceledException)

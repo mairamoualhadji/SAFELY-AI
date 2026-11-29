@@ -5,11 +5,19 @@ using SafelyAI.Antivirus.SignatureEngine;
 namespace SafelyAI.Antivirus.FileScanner;
 
 /// <summary>Read-only local scanner. It never executes, deletes, or modifies scanned files.</summary>
-public sealed class FileScannerService(SignatureDatabase? signatures = null, HeuristicAnalyzer? heuristics = null)
+public sealed class FileScannerService
 {
-    private readonly SignatureDatabase _signatures = signatures ?? new();
-    private readonly HeuristicAnalyzer _heuristics = heuristics ?? new();
+    private readonly SignatureDatabase _signatures;
+    private readonly HeuristicAnalyzer _heuristics;
+    private readonly ArchiveSignatureScanner _archiveScanner;
     private const long MaxFileSize = 256L * 1024 * 1024;
+
+    public FileScannerService(SignatureDatabase? signatures = null, HeuristicAnalyzer? heuristics = null)
+    {
+        _signatures = signatures ?? new();
+        _heuristics = heuristics ?? new();
+        _archiveScanner = new(_signatures);
+    }
 
     public async Task<FileScanResult> ScanAsync(IEnumerable<string> roots, IProgress<FileScanProgress>? progress = null, CancellationToken cancellationToken = default)
     {
@@ -25,16 +33,40 @@ public sealed class FileScannerService(SignatureDatabase? signatures = null, Heu
                 var info = new FileInfo(file);
                 if (info.Length > MaxFileSize) { skipped++; continue; }
                 string hash;
+                var contentSignature = new ContentSignatureMatcher();
                 await using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 {
-                    hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
-                    bytes += stream.Length;
+                    using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    var buffer = new byte[64 * 1024];
+                    long fileBytes = 0;
+                    while (true)
+                    {
+                        var read = await stream.ReadAsync(buffer, cancellationToken);
+                        if (read == 0) break;
+                        digest.AppendData(buffer, 0, read);
+                        contentSignature.Append(buffer, read);
+                        fileBytes += read;
+                    }
+                    hash = Convert.ToHexString(digest.GetHashAndReset());
+                    bytes += fileBytes;
                 }
                 scanned++;
-                if (_signatures.TryMatch(hash, out var signatureName))
+                if (contentSignature.IsMatch)
+                    threats.Add(new(ContentSignatureMatcher.EicarName, file, hash, FileThreatSeverity.High,
+                        "Le motif de test EICAR a été trouvé dans le contenu du fichier. Il s’agit d’un fichier de test inoffensif, pas d’un malware réel.", DateTime.Now));
+                else if (_signatures.TryMatch(hash, out var signatureName))
                     threats.Add(new(signatureName, file, hash, FileThreatSeverity.High, "Correspondance exacte avec une signature SHA-256 locale.", DateTime.Now));
                 else
                 {
+                    var archive = await _archiveScanner.ScanAsync(file, cancellationToken);
+                    if (archive.Incomplete) skipped++;
+                    if (archive.Match is { } match)
+                    {
+                        threats.Add(new(match.Name, file, hash, FileThreatSeverity.High,
+                            $"Signature SHA-256 exacte dans l’entrée d’archive « {match.EntryPath} » (SHA-256 interne : {match.EntrySha256}). L’archive entière peut être mise en quarantaine.", DateTime.Now));
+                        continue;
+                    }
+
                     IReadOnlyList<HeuristicFinding> findings;
                     try { findings = _heuristics.Analyze(file, info.Length); } catch { findings = []; }
                     if (findings.Count > 0)

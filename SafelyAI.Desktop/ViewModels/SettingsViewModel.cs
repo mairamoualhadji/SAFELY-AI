@@ -66,8 +66,8 @@ public class SettingsViewModel : ObservableObject
         {
             IsBackgroundProtectionEnabled = UserBackgroundProtectionStartup.IsEnabled();
             BackgroundProtectionStatus = IsBackgroundProtectionEnabled
-                ? "Activée au démarrage de votre session Windows. Contrôle jusqu’à 20 000 fichiers déjà présents puis les nouveaux téléchargements; tente un scan Defender sans UAC pour les nouveaux fichiers et continue localement si refusé. Mode utilisateur, sans blocage noyau."
-                : "Désactivée. L’agent surveille le dossier Téléchargements quand il est activé, même après fermeture de la fenêtre SAFELY AI.";
+                ? "Activée au démarrage de votre session Windows. Contrôle jusqu’à 20 000 fichiers déjà présents au premier niveau de Téléchargements, puis surveille les nouveaux fichiers de premier niveau du Bureau, des Documents, de Téléchargements et de Temp. Mode utilisateur, sans blocage noyau."
+                : "Désactivée. L’agent surveille les nouveaux fichiers de premier niveau du Bureau, des Documents, de Téléchargements et de Temp lorsqu’il est activé, même après fermeture de la fenêtre SAFELY AI.";
         }
         catch (Exception exception)
         {
@@ -82,8 +82,8 @@ public class SettingsViewModel : ObservableObject
         {
             UserBackgroundProtectionStartup.EnableAndStart();
             IsBackgroundProtectionEnabled = true;
-            BackgroundProtectionStatus = "Activée. L’agent contrôle les fichiers déjà présents dans Téléchargements puis les nouveaux fichiers, tente un scan Defender sans UAC pour les nouveaux, applique le mode enregistré et isole les matches SHA-256 exacts.";
-            _session.AddNotification("Protection en arrière-plan activée", "L’agent se lance maintenant et à l’ouverture de votre session Windows. Il fonctionne en mode utilisateur et ne bloque pas avant exécution.", "Information");
+            BackgroundProtectionStatus = "Activée. L’agent contrôle jusqu’à 20 000 fichiers de premier niveau déjà présents dans Téléchargements et surveille les nouveaux fichiers de premier niveau du Bureau, Documents, Téléchargements et Temp. Les matches SHA-256 exacts sont isolés.";
+            _session.AddNotification("Protection en arrière-plan activée", "L’agent démarre maintenant et à l’ouverture de votre session Windows. Il surveille certains dossiers de votre compte, fonctionne en mode utilisateur et ne bloque pas avant exécution.", "Information");
         }
         catch (Exception exception)
         {
