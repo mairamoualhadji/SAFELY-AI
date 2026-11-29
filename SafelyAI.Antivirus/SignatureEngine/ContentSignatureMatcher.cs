@@ -13,6 +13,23 @@ internal sealed class ContentSignatureMatcher
 
     public bool IsMatch { get; private set; }
 
+    public static bool SelfTest()
+    {
+        var negativePattern = Pattern.ToArray();
+        negativePattern[negativePattern.Length / 2] ^= 1;
+        var negativeMatcher = new ContentSignatureMatcher();
+        negativeMatcher.Append(negativePattern, negativePattern.Length);
+        if (negativeMatcher.IsMatch) return false;
+
+        var matcher = new ContentSignatureMatcher();
+        var split = Pattern.Length / 2;
+        matcher.Append(Pattern.AsSpan(0, split).ToArray(), split);
+        if (matcher.IsMatch) return false;
+        var remainder = Pattern.AsSpan(split).ToArray();
+        matcher.Append(remainder, remainder.Length);
+        return matcher.IsMatch;
+    }
+
     public void Append(byte[] bytes, int count)
     {
         if (IsMatch) return;

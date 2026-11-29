@@ -1,5 +1,6 @@
 using SafelyAI.Desktop.Helpers;
 using SafelyAI.Desktop.Services;
+using System.Windows;
 
 namespace SafelyAI.Desktop.ViewModels;
 
@@ -82,7 +83,7 @@ public class SettingsViewModel : ObservableObject
         {
             UserBackgroundProtectionStartup.EnableAndStart();
             IsBackgroundProtectionEnabled = true;
-            BackgroundProtectionStatus = "Activée. L’agent surveille récursivement Bureau, Documents, Téléchargements et Temp. Il contrôle au démarrage jusqu’à 20 000 fichiers de Téléchargements et 2 000 dans chaque autre dossier. Les matches SHA-256 et détections ClamAV confirmées sont mis en quarantaine automatiquement lorsque les signatures sont disponibles.";
+            BackgroundProtectionStatus = "Activée. L’agent surveille les nouveaux fichiers stabilisés au premier niveau de Bureau, Documents, Téléchargements et Temp. Au démarrage, il contrôle jusqu’à 20 000 fichiers déjà présents au premier niveau de Téléchargements. Les correspondances SHA-256 exactes et détections ClamAV confirmées sont mises en quarantaine automatiquement lorsque les signatures sont disponibles.";
             _session.AddNotification("Protection en arrière-plan activée", "L’agent démarre maintenant et à l’ouverture de votre session Windows. Il surveille certains dossiers de votre compte, fonctionne en mode utilisateur et ne bloque pas avant exécution.", "Information");
         }
         catch (Exception exception)
@@ -90,6 +91,11 @@ public class SettingsViewModel : ObservableObject
             IsBackgroundProtectionEnabled = false;
             BackgroundProtectionStatus = $"Activation impossible : {exception.Message}";
             _session.AddNotification("Protection en arrière-plan indisponible", exception.Message, "Avertissement");
+            MessageBox.Show(
+                $"SAFELY AI n’a pas pu activer la protection en arrière-plan.{Environment.NewLine}{Environment.NewLine}{exception.Message}{Environment.NewLine}{Environment.NewLine}Consultez aussi le journal local : %LOCALAPPDATA%\\SafelyAI\\Logs\\background-protection.log",
+                "Activation de la protection impossible",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
         }
     }
 

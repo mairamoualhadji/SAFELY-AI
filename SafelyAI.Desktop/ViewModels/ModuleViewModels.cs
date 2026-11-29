@@ -55,6 +55,8 @@ public sealed class AntivirusViewModel : ObservableObject
     public RelayCommand ConfigureSignatureFeedCommand { get; }
     public RelayCommand UpdateSignatureFeedCommand { get; }
     public RelayCommand RemoveSignatureFeedKeyCommand { get; }
+    public RelayCommand AntivirusSelfTestCommand { get; }
+    public RelayCommand UpdateClamAvSignaturesCommand { get; }
     public ObservableCollection<string> RemovableDrives { get; } = [];
     private readonly MicrosoftDefenderService _defender = new();
     private bool _isDefenderScanRunning;
@@ -68,6 +70,16 @@ public sealed class AntivirusViewModel : ObservableObject
     public bool IsUpdatingSignatureFeed { get => _isUpdatingSignatureFeed; private set { if (Set(ref _isUpdatingSignatureFeed, value)) OnPropertyChanged(nameof(CanUpdateSignatureFeed)); } }
     public bool CanUpdateSignatureFeed => !IsUpdatingSignatureFeed;
     public string SignatureFeedStatus { get => _signatureFeedStatus; private set => Set(ref _signatureFeedStatus, value); }
+    private bool _isRunningAntivirusSelfTest;
+    private string _antivirusSelfTestStatus = "Le test crée un fichier EICAR inoffensif dans Temp, le détecte, le met en quarantaine, le restaure puis le supprime.";
+    public bool IsRunningAntivirusSelfTest { get => _isRunningAntivirusSelfTest; private set { if (Set(ref _isRunningAntivirusSelfTest, value)) OnPropertyChanged(nameof(CanUpdateClamAv)); } }
+    public bool CanRunAntivirusSelfTest => !IsRunningAntivirusSelfTest && !IsUpdatingClamAv && !Session.IsScanRunning;
+    public string AntivirusSelfTestStatus { get => _antivirusSelfTestStatus; private set => Set(ref _antivirusSelfTestStatus, value); }
+    private bool _isUpdatingClamAv;
+    private string _clamAvUpdateStatus = "ClamAV/FreshClam sera détecté au lancement du contrôle.";
+    public bool IsUpdatingClamAv { get => _isUpdatingClamAv; private set { if (Set(ref _isUpdatingClamAv, value)) OnPropertyChanged(nameof(CanUpdateClamAv)); OnPropertyChanged(nameof(CanRunAntivirusSelfTest)); } }
+    public bool CanUpdateClamAv => !IsUpdatingClamAv && !IsRunningAntivirusSelfTest;
+    public string ClamAvUpdateStatus { get => _clamAvUpdateStatus; private set => Set(ref _clamAvUpdateStatus, value); }
     private string? _selectedRemovableDrive;
     public string? SelectedRemovableDrive { get => _selectedRemovableDrive; set => Set(ref _selectedRemovableDrive, value); }
     public BackupListItem? SelectedBackup { get => _selectedBackup; set { if (Set(ref _selectedBackup, value)) OnPropertyChanged(nameof(CanRestoreBackup)); } }
@@ -109,6 +121,8 @@ public sealed class AntivirusViewModel : ObservableObject
         ConfigureSignatureFeedCommand = new(_ => ConfigureSignatureFeed());
         UpdateSignatureFeedCommand = new(_ => _ = UpdateSignatureFeedAsync());
         RemoveSignatureFeedKeyCommand = new(_ => RemoveSignatureFeedKey());
+        AntivirusSelfTestCommand = new(_ => _ = RunAntivirusSelfTestAsync());
+        UpdateClamAvSignaturesCommand = new(_ => _ = UpdateClamAvSignaturesAsync());
         RefreshUsbDrives();
         if (Session.SignatureFeedUpdatedAtUtc is { } cachedAt)
             SignatureFeedStatus = $"Cache hors ligne disponible · actualisé le {cachedAt.ToLocalTime():dd/MM/yyyy HH:mm}.";
@@ -139,6 +153,55 @@ public sealed class AntivirusViewModel : ObservableObject
     {
         _signatureFeedTimer?.Stop();
         _signatureFeedTimer = null;
+    }
+
+    private async Task RunAntivirusSelfTestAsync()
+    {
+        if (!CanRunAntivirusSelfTest) return;
+        IsRunningAntivirusSelfTest = true;
+        OnPropertyChanged(nameof(CanRunAntivirusSelfTest));
+        AntivirusSelfTestStatus = "Auto-test en cours : création temporaire, scan, quarantaine, restauration et suppression…";
+        try
+        {
+            var result = await new AntivirusSelfTestService().RunAsync();
+            AntivirusSelfTestStatus = result.Message;
+            Session.AddActivity("Auto-test antivirus", result.Passed ? "Réussi" : "À vérifier", result.Message);
+            Session.AddNotification(result.Passed ? "Auto-test antivirus réussi" : "Auto-test antivirus à vérifier", result.Message,
+                result.Passed ? "Information" : "Avertissement");
+        }
+        catch (Exception ex)
+        {
+            AntivirusSelfTestStatus = $"Auto-test interrompu : {ex.Message}";
+            Session.AddNotification("Auto-test antivirus impossible", AntivirusSelfTestStatus, "Avertissement");
+        }
+        finally
+        {
+            IsRunningAntivirusSelfTest = false;
+            OnPropertyChanged(nameof(CanRunAntivirusSelfTest));
+        }
+    }
+
+    private async Task UpdateClamAvSignaturesAsync()
+    {
+        if (!CanUpdateClamAv) return;
+        IsUpdatingClamAv = true;
+        ClamAvUpdateStatus = "Vérification de ClamAV et FreshClam; la première mise à jour peut prendre plusieurs minutes…";
+        try
+        {
+            var result = await new SafelyAI.Antivirus.FileScanner.ClamAvSignatureUpdater().UpdateIfDueAsync();
+            ClamAvUpdateStatus = result.Message;
+            Session.AddActivity("Signatures ClamAV", result.Updated ? "Base actualisée" : "Contrôle terminé", result.Message);
+            var isCurrent = result.Message.StartsWith("Base ClamAV locale présente", StringComparison.OrdinalIgnoreCase);
+            var succeeded = result.Updated || isCurrent;
+            Session.AddNotification(!result.Available ? "FreshClam indisponible" : succeeded ? "Contrôle FreshClam terminé" : "Échec de mise à jour FreshClam", result.Message,
+                succeeded ? "Information" : "Avertissement");
+        }
+        catch (Exception ex)
+        {
+            ClamAvUpdateStatus = $"Contrôle FreshClam impossible : {ex.Message}";
+            Session.AddNotification("Contrôle FreshClam impossible", ClamAvUpdateStatus, "Avertissement");
+        }
+        finally { IsUpdatingClamAv = false; }
     }
 
     private void StartSignatureFeedTimer()

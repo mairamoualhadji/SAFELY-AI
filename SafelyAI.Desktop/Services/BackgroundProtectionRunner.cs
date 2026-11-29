@@ -17,13 +17,11 @@ public sealed class BackgroundProtectionRunner
     public const string StopEventName = "Local\\SAFELY_AI_BACKGROUND_STOP";
     public const string MutexName = "Local\\SAFELY_AI_BACKGROUND_SINGLE_INSTANCE";
 
-    private readonly string _downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     private readonly string _logPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafelyAI", "Logs", "background-protection.log");
 
     public async Task RunAsync(CancellationToken cancellationToken = default)
     {
         if (!OperatingSystem.IsWindows()) return;
-        Directory.CreateDirectory(_downloads);
         Directory.CreateDirectory(Path.GetDirectoryName(_logPath)!);
 
         using var singleInstance = new Mutex(false, MutexName);
@@ -39,7 +37,8 @@ public sealed class BackgroundProtectionRunner
         var threatHistory = new ThreatHistoryStore();
         using var feed = new MalwareBazaarSignatureFeed(signatures);
         var pollingInterval = GetPollingInterval(AppPreferencesStore.Load().ProtectionMode);
-        var downloadsPath = Path.GetFullPath(_downloads);
+        var downloadsPath = Path.GetFullPath(ScanScopes.Downloads());
+        Directory.CreateDirectory(downloadsPath);
         var monitoredDirectories = ScanScopes.Quick()
             .Where(Directory.Exists)
             .Select(Path.GetFullPath)
@@ -48,10 +47,12 @@ public sealed class BackgroundProtectionRunner
         var monitors = monitoredDirectories.Select(directory => new DownloadMonitor(
             directory,
             pollingInterval,
-            reconcileExistingOnStart: true,
-            maxStartupReconciliationFiles: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath) ? 20_000 : 2_000,
-            includeSubdirectories: true)).ToArray();
-        var scanQueue = Channel.CreateBounded<DownloadReadyEventArgs>(new BoundedChannelOptions(256)
+            reconcileExistingOnStart: StringComparer.OrdinalIgnoreCase.Equals(directory, downloadsPath),
+            maxStartupReconciliationFiles: 20_000,
+            includeSubdirectories: false)).ToArray();
+        // Reserve enough queue space for the entire bounded Downloads startup reconciliation,
+        // plus a buffer for newly arriving files while those older files are scanned.
+        var scanQueue = Channel.CreateBounded<DownloadReadyEventArgs>(new BoundedChannelOptions(24_576)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
@@ -71,10 +72,15 @@ public sealed class BackgroundProtectionRunner
         Task? clamAvUpdateWorker = null;
         try
         {
+            var contentMatcherSelfCheckPassed = FileScannerService.VerifyBuiltInContentMatcher();
+            WriteLog(contentMatcherSelfCheckPassed ? "INFO" : "CRITICAL",
+                contentMatcherSelfCheckPassed
+                    ? "Auto-vérification en mémoire du détecteur EICAR réussie; aucun fichier n’a été créé."
+                    : "Auto-vérification du détecteur EICAR échouée; le contrôle du contenu doit être considéré indisponible.");
             scanWorker = ProcessScanQueueAsync(scanQueue.Reader, linkedCancellation.Token);
             clamAvUpdateWorker = UpdateClamAvPeriodicallyAsync(linkedCancellation.Token);
             foreach (var monitor in monitors) monitor.Start();
-            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; arborescences surveillées : {string.Join("; ", monitoredDirectories)}. Le contrôle initial récursif porte sur Téléchargements (limite de 20 000 fichiers).");
+            WriteLog("INFO", $"Protection en arrière-plan active pour {Environment.UserName}; dossiers surveillés au premier niveau : {string.Join("; ", monitoredDirectories)}. Le contrôle initial porte sur au maximum 20 000 fichiers déjà présents au premier niveau de Téléchargements; les autres dossiers ne sont pas rescannés au démarrage.");
             if (WindowsCredentialStore.TryRead(out var apiKey))
                 await TryUpdateFeedAsync(apiKey, feed, linkedCancellation.Token);
             else
@@ -111,18 +117,28 @@ public sealed class BackgroundProtectionRunner
             WriteLog("INFO", "Protection en arrière-plan arrêtée.");
         }
 
-        async Task ScanAndRespondAsync(string path, bool isReconciliation)
+        async Task ScanBatchAndRespondAsync(IReadOnlyList<DownloadReadyEventArgs> batch)
         {
             try
             {
-                if (!File.Exists(path)) return;
-                var result = await scanner.ScanAsync([path], cancellationToken: linkedCancellation.Token);
+                var paths = batch.Select(item => item.Path)
+                    .Where(File.Exists)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                if (paths.Length == 0) return;
+
+                var result = await scanner.ScanAsync(paths, cancellationToken: linkedCancellation.Token);
                 var findings = result.Threats.ToList();
+                foreach (var skipped in result.SkippedDetails?.Take(10) ?? [])
+                    WriteLog("WARN", $"Fichier ignoré pendant l’analyse : {skipped.Path}; raison : {skipped.Reason}");
+                if (result.SkippedFiles > 10)
+                    WriteLog("WARN", $"{result.SkippedFiles - 10} autre(s) fichier(s) ignoré(s) dans ce lot; détails non affichés pour limiter la taille du journal.");
+
                 if (ClamAvScanEngine.FindInstalledScanner() is not null)
                 {
-                    var clamResult = await clamAvScanner.ScanAsync([path], linkedCancellation.Token);
+                    var clamResult = await clamAvScanner.ScanAsync(paths, linkedCancellation.Token);
                     if (!clamResult.Completed)
-                        WriteLog("WARN", $"Analyse ClamAV incomplète pour {path} : {clamResult.Message}");
+                        WriteLog("WARN", $"Analyse ClamAV incomplète pour un lot de {paths.Length} fichier(s) : {clamResult.Message}");
 
                     foreach (var detection in clamResult.Detections)
                     {
@@ -141,7 +157,8 @@ public sealed class BackgroundProtectionRunner
 
                 if (findings.Count == 0)
                 {
-                    WriteLog("INFO", $"Fichier analysé{(isReconciliation ? " lors du contrôle initial" : " après détection d’un changement")}: {path}; aucune menace confirmée, {result.SkippedFiles} fichier(s) ignoré(s).");
+                    var isReconciliation = batch.Any(item => item.IsReconciliation);
+                    WriteLog("INFO", $"Lot de {paths.Length} fichier(s) analysé{(isReconciliation ? " lors du contrôle initial" : " après détection de changements")}; aucune menace confirmée, {result.SkippedFiles} fichier(s) ignoré(s).");
                     return;
                 }
 
@@ -167,13 +184,21 @@ public sealed class BackgroundProtectionRunner
                     WriteLog("WARN", $"Indicateur heuristique à vérifier : {finding.Name}; {finding.Path}; {finding.Details}");
             }
             catch (OperationCanceledException) { }
-            catch (Exception exception) { WriteLog("ERROR", $"Analyse du téléchargement impossible : {path}; {exception.Message}"); }
+            catch (Exception exception) { WriteLog("ERROR", $"Analyse d’un lot de {batch.Count} fichier(s) impossible : {exception.Message}"); }
         }
 
         async Task ProcessScanQueueAsync(ChannelReader<DownloadReadyEventArgs> reader, CancellationToken token)
         {
-            await foreach (var item in reader.ReadAllAsync(token))
-                await ScanAndRespondAsync(item.Path, item.IsReconciliation);
+            const int batchSize = 32;
+            var batch = new List<DownloadReadyEventArgs>(batchSize);
+            while (await reader.WaitToReadAsync(token))
+            {
+                batch.Clear();
+                while (batch.Count < batchSize && reader.TryRead(out var item))
+                    batch.Add(item);
+                if (batch.Count > 0)
+                    await ScanBatchAndRespondAsync(batch);
+            }
         }
     }
 

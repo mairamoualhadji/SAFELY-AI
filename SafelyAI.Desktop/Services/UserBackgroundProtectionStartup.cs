@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Security;
 using System.Security.Principal;
+using System.Text;
+using System.Xml;
 using Microsoft.Win32;
 using System.Xml.Linq;
 
@@ -18,7 +20,30 @@ public static class UserBackgroundProtectionStartup
     {
         if (!OperatingSystem.IsWindows()) return false;
         using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-        return key?.GetValue(ValueName) is string value && !string.IsNullOrWhiteSpace(value);
+        return key?.GetValue(ValueName) is string value
+            && !string.IsNullOrWhiteSpace(value)
+            && IsScheduledTaskRegistered();
+    }
+
+    private static bool IsScheduledTaskRegistered()
+    {
+        try
+        {
+            RunSchtasks("/Query", "/TN", TaskName);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
     }
 
     public static void EnableAndStart()
@@ -72,7 +97,7 @@ public static class UserBackgroundProtectionStartup
         var sid = WindowsIdentity.GetCurrent().User?.Value
             ?? throw new SecurityException("Impossible de déterminer l’utilisateur Windows pour la tâche de protection.");
         XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
-        var task = new XDocument(new XElement(ns + "Task", new XAttribute("version", "1.4"),
+        var task = new XDocument(new XDeclaration("1.0", "UTF-16", null), new XElement(ns + "Task", new XAttribute("version", "1.4"),
             new XElement(ns + "RegistrationInfo", new XElement(ns + "Description", "Protection en arrière-plan SAFELY AI pour la session utilisateur.")),
             new XElement(ns + "Triggers", new XElement(ns + "LogonTrigger",
                 new XElement(ns + "Enabled", "true"), new XElement(ns + "UserId", sid))),
@@ -96,7 +121,14 @@ public static class UserBackgroundProtectionStartup
         var xmlPath = Path.Combine(taskDirectory, $"{Guid.NewGuid():N}.xml");
         try
         {
-            task.Save(xmlPath);
+            // schtasks.exe imports UTF-16 task files reliably; a UTF-8 file without a declaration
+            // is misread by some Windows builds as malformed XML at line 1, column 2.
+            using (var writer = XmlWriter.Create(xmlPath, new XmlWriterSettings
+            {
+                Encoding = Encoding.Unicode,
+                Indent = true
+            }))
+                task.Save(writer);
             RunSchtasks("/Create", "/TN", TaskName, "/XML", xmlPath, "/F");
         }
         finally
@@ -111,15 +143,31 @@ public static class UserBackgroundProtectionStartup
     {
         var schtasks = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
         if (!File.Exists(schtasks)) throw new FileNotFoundException("schtasks.exe est introuvable.", schtasks);
-        var startInfo = new ProcessStartInfo(schtasks) { UseShellExecute = false, CreateNoWindow = true };
+        var startInfo = new ProcessStartInfo(schtasks)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
         foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
         using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("Windows n’a pas pu démarrer le Planificateur de tâches.");
+        var standardOutput = process.StandardOutput.ReadToEndAsync();
+        var standardError = process.StandardError.ReadToEndAsync();
         if (!process.WaitForExit(30_000))
         {
             process.Kill(entireProcessTree: true);
             throw new TimeoutException("Le Planificateur de tâches n’a pas répondu.");
         }
-        if (process.ExitCode != 0) throw new InvalidOperationException($"Le Planificateur de tâches a refusé la tâche SAFELY AI (code {process.ExitCode}).");
+        Task.WaitAll(standardOutput, standardError);
+        if (process.ExitCode != 0)
+        {
+            var details = string.Join(Environment.NewLine,
+                new[] { standardError.Result, standardOutput.Result }.Where(value => !string.IsNullOrWhiteSpace(value)).Select(value => value.Trim()));
+            throw new InvalidOperationException(
+                $"Le Planificateur de tâches a refusé l’opération sur « {TaskName} » (code {process.ExitCode})."
+                + (details.Length > 0 ? $"{Environment.NewLine}{details}" : string.Empty));
+        }
     }
 
     public static void Disable()
