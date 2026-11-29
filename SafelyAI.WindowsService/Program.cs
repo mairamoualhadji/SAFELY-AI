@@ -12,7 +12,6 @@ using SafelyAI.SystemMonitor.StartupMonitor;
 using SafelyAI.SystemMonitor.HardwareMonitor;
 using SafelyAI.Infrastructure.Database;
 using SafelyAI.Infrastructure.Logging;
-using SafelyAI.Core.Interfaces;
 
 var builder = Host.CreateApplicationBuilder(args);
 
