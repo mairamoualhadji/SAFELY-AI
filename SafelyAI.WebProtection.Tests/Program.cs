@@ -2,6 +2,10 @@
 using System;
 using System.IO;
 using System.Collections.Generic;
+using System.Security.Cryptography;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.Data.Sqlite;
 
 using SafelyAI.WebProtection.PhishingDetection;
 using SafelyAI.WebProtection.DomainReputation;
@@ -358,29 +362,237 @@ var cancelled = recoveryManager.RestoreFile(
 
 Console.WriteLine("\n=== TEST DATABASE MANAGER ===");
 
-string databasePath = Path.Combine(
+string databaseDirectory = Path.Combine(
     Path.GetTempPath(),
-    "safely_ai_test.db"
+    $"SafelyAI_DatabaseTest_{Guid.NewGuid():N}"
+);
+string databasePath = Path.Combine(databaseDirectory, "safely_ai_test.db");
+
+try
+{
+    var databaseManager =
+        new SafelyAI.Infrastructure.Database.DatabaseManager(databasePath);
+
+    Console.WriteLine("\nTest de connexion chiffrée :");
+    Console.WriteLine($"Connexion réussie : {databaseManager.TestConnection()}");
+
+    databaseManager.Initialize();
+    databaseManager.SaveEvent(new SafelyAI.Core.Models.SecurityEvent
+    {
+        EventType = "DatabaseSelfTest",
+        Description = "Vérification de la persistance SQLCipher.",
+        Severity = "Faible"
+    });
+
+    databaseManager.Close();
+
+    var reopenedDatabase =
+        new SafelyAI.Infrastructure.Database.DatabaseManager(databasePath);
+    reopenedDatabase.Initialize();
+    Console.WriteLine("Réouverture avec la clé DPAPI : réussie");
+    reopenedDatabase.Close();
+
+    var header = File.ReadAllBytes(databasePath).Take(16).ToArray();
+    var plainSqliteHeader = "SQLite format 3\0"u8.ToArray();
+    Console.WriteLine($"En-tête SQLite lisible en clair : {header.SequenceEqual(plainSqliteHeader)}");
+    string keyPath = $"{databasePath}.key";
+    Console.WriteLine($"Clé protégée créée : {File.Exists(keyPath)}");
+
+    string temporaryKeyBackupPath = $"{keyPath}.backup";
+    File.Move(keyPath, temporaryKeyBackupPath);
+    try
+    {
+        _ = new SafelyAI.Infrastructure.Database.DatabaseManager(databasePath);
+        Console.WriteLine("Clé absente refusée : False");
+    }
+    catch (InvalidOperationException)
+    {
+        Console.WriteLine("Clé absente refusée : True");
+    }
+    finally
+    {
+        File.Move(temporaryKeyBackupPath, keyPath);
+    }
+}
+finally
+{
+    if (Directory.Exists(databaseDirectory))
+    {
+        Directory.Delete(databaseDirectory, recursive: true);
+    }
+}
+
+Console.WriteLine("Fichiers de test supprimés.");
+
+Console.WriteLine("\n=== TEST MIGRATION SQLITE VERS SQLCIPHER ===");
+
+string migrationDirectory = Path.Combine(
+    Path.GetTempPath(),
+    $"SafelyAI_MigrationTest_{Guid.NewGuid():N}"
+);
+string legacyDatabasePath = Path.Combine(migrationDirectory, "legacy.db");
+string migratedDatabasePath = Path.Combine(migrationDirectory, "safely_ai_migrated.db");
+
+try
+{
+    Directory.CreateDirectory(migrationDirectory);
+    var legacyConnectionString = new SqliteConnectionStringBuilder
+    {
+        DataSource = legacyDatabasePath,
+        Mode = SqliteOpenMode.ReadWriteCreate
+    }.ToString();
+
+    using (var legacyConnection = new SqliteConnection(legacyConnectionString))
+    {
+        legacyConnection.Open();
+        using var command = legacyConnection.CreateCommand();
+        command.CommandText = """
+            CREATE TABLE SecurityEvents (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                EventType TEXT NOT NULL,
+                Description TEXT NOT NULL,
+                Severity TEXT NOT NULL,
+                CreatedAt TEXT NOT NULL
+            );
+            CREATE TABLE SecurityIncidents (
+                Id TEXT PRIMARY KEY,
+                Title TEXT NOT NULL,
+                Description TEXT NOT NULL,
+                Type TEXT NOT NULL,
+                Severity TEXT NOT NULL,
+                Status TEXT NOT NULL,
+                CreatedAt TEXT NOT NULL,
+                UpdatedAt TEXT NULL
+            );
+            INSERT INTO SecurityEvents (EventType, Description, Severity, CreatedAt)
+            VALUES ('MigrationTest', 'Événement legacy', 'Faible', '2026-11-29T00:00:00.0000000Z');
+            INSERT INTO SecurityIncidents
+                (Id, Title, Description, Type, Severity, Status, CreatedAt, UpdatedAt)
+            VALUES
+                ('00000000-0000-0000-0000-000000000001', 'Incident legacy', 'Test de migration',
+                 'Migration', 'Modéré', 'Ouvert', '2026-11-29T00:00:00.0000000Z', NULL);
+            """;
+        command.ExecuteNonQuery();
+    }
+
+#pragma warning disable CA1416 // Le scénario de migration est exécuté sur Windows avec DPAPI.
+    var migration = SafelyAI.Infrastructure.Database.DatabaseMigrationService
+        .MigratePlaintextDatabase(legacyDatabasePath, migratedDatabasePath);
+#pragma warning restore CA1416
+    var migratedManager =
+        new SafelyAI.Infrastructure.Database.DatabaseManager(migratedDatabasePath);
+    string backupDatabasePath = Path.Combine(migrationDirectory, "safely_ai_backup.db");
+    migratedManager.CreateEncryptedBackup(backupDatabasePath);
+    var migratedIncidents = migratedManager.LoadIncidents();
+    migratedManager.Close();
+
+    var backupManager =
+        new SafelyAI.Infrastructure.Database.DatabaseManager(backupDatabasePath);
+    var backupIncidents = backupManager.LoadIncidents();
+    backupManager.Close();
+
+#pragma warning disable CA1416 // Audit ACL exécuté sur Windows, cible du service SAFELY AI.
+    var backupKeySecurity = new FileInfo($"{backupDatabasePath}.key").GetAccessControl();
+    var backupKeyRules = backupKeySecurity.GetAccessRules(
+        includeExplicit: true,
+        includeInherited: true,
+        targetType: typeof(SecurityIdentifier));
+    var hasSystemRule = false;
+    var hasAdministratorsRule = false;
+    foreach (FileSystemAccessRule rule in backupKeyRules)
+    {
+        if (rule.IdentityReference is not SecurityIdentifier identity)
+        {
+            continue;
+        }
+
+        hasSystemRule |= identity.IsWellKnown(WellKnownSidType.LocalSystemSid);
+        hasAdministratorsRule |= identity.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+    }
+#pragma warning restore CA1416
+
+    var migratedHeader = File.ReadAllBytes(migratedDatabasePath).Take(16).ToArray();
+    var backupHeader = File.ReadAllBytes(backupDatabasePath).Take(16).ToArray();
+    Console.WriteLine($"Événements migrés : {migration.EventsCopied}");
+    Console.WriteLine($"Incidents migrés : {migration.IncidentsCopied}");
+    Console.WriteLine($"Source conservée : {File.Exists(legacyDatabasePath)}");
+    Console.WriteLine($"Destination chiffrée : {!migratedHeader.SequenceEqual("SQLite format 3\0"u8.ToArray())}");
+    Console.WriteLine($"Incident relu après migration : {migratedIncidents.Count == 1}");
+    Console.WriteLine($"Sauvegarde chiffrée restaurable : {!backupHeader.SequenceEqual("SQLite format 3\0"u8.ToArray()) && backupIncidents.Count == 1}");
+    Console.WriteLine($"ACL clé restreinte : {hasSystemRule && hasAdministratorsRule}");
+
+    string migratedKeyPath = $"{migratedDatabasePath}.key";
+    string keyBackupPath = $"{migratedKeyPath}.backup";
+    File.Copy(migratedKeyPath, keyBackupPath, overwrite: true);
+    try
+    {
+        File.WriteAllBytes(migratedKeyPath, RandomNumberGenerator.GetBytes(32));
+        _ = new SafelyAI.Infrastructure.Database.DatabaseManager(migratedDatabasePath);
+        Console.WriteLine("Clé corrompue refusée : False");
+    }
+    catch (InvalidOperationException)
+    {
+        Console.WriteLine("Clé corrompue refusée : True");
+    }
+    finally
+    {
+        File.Copy(keyBackupPath, migratedKeyPath, overwrite: true);
+        File.Delete(keyBackupPath);
+    }
+}
+finally
+{
+    SqliteConnection.ClearAllPools();
+    if (Directory.Exists(migrationDirectory))
+    {
+        Directory.Delete(migrationDirectory, recursive: true);
+    }
+}
+
+Console.WriteLine("Fichiers de migration supprimés.");
+
+Console.WriteLine("\n=== TEST QUOTA DE STOCKAGE ===");
+
+string quotaDirectory = Path.Combine(
+    Path.GetTempPath(),
+    $"SafelyAI_QuotaTest_{Guid.NewGuid():N}"
 );
 
-var databaseManager =
-    new SafelyAI.Infrastructure.Database.DatabaseManager(databasePath);
-
-Console.WriteLine("\nTest de connexion :");
-Console.WriteLine($"Connexion réussie : {databaseManager.TestConnection()}");
-
-databaseManager.Initialize();
-
-Console.WriteLine("\nInitialisation de la base :");
-Console.WriteLine($"Fichier créé : {File.Exists(databasePath)}");
-
-databaseManager.Close();
-
-if (File.Exists(databasePath))
+try
 {
-    File.Delete(databasePath);
-    Console.WriteLine("Fichier de test supprimé.");
+    Directory.CreateDirectory(quotaDirectory);
+    string oldLogPath = Path.Combine(quotaDirectory, "old.log");
+    string newLogPath = Path.Combine(quotaDirectory, "new.log");
+    string protectedDatabasePath = Path.Combine(quotaDirectory, "safelyai.db");
+    string protectedKeyPath = $"{protectedDatabasePath}.key";
+    File.WriteAllBytes(oldLogPath, new byte[1024]);
+    File.WriteAllBytes(newLogPath, new byte[1024]);
+    File.WriteAllBytes(protectedDatabasePath, new byte[1024]);
+    File.WriteAllBytes(protectedKeyPath, new byte[1024]);
+    File.SetLastWriteTimeUtc(oldLogPath, DateTime.UtcNow.AddDays(-30));
+
+    var quotaService = new SafelyAI.Infrastructure.Database.StorageQuotaService(
+        quotaDirectory,
+        quotaBytes: 1);
+    var quotaReport = quotaService.Analyze();
+    var refusedPurge = quotaService.Purge(confirmed: false, DateTime.UtcNow.AddDays(-7));
+    var refusalKeptOldLog = !refusedPurge.Confirmed && File.Exists(oldLogPath);
+    var purge = quotaService.Purge(confirmed: true, DateTime.UtcNow.AddDays(-7));
+
+    Console.WriteLine($"Quota dépassé : {quotaReport.IsExceeded}");
+    Console.WriteLine($"Purge sans confirmation refusée : {refusalKeptOldLog}");
+    Console.WriteLine($"Fichier ancien supprimé : {!File.Exists(oldLogPath) && purge.DeletedFiles == 1}");
+    Console.WriteLine($"Base et clé conservées : {File.Exists(protectedDatabasePath) && File.Exists(protectedKeyPath)}");
 }
+finally
+{
+    if (Directory.Exists(quotaDirectory))
+    {
+        Directory.Delete(quotaDirectory, recursive: true);
+    }
+}
+
+Console.WriteLine("Fichiers de quota supprimés.");
 
 Console.WriteLine("\n=== TEST SECURITY LOGGER ===");
 
