@@ -20,6 +20,7 @@ public class MainViewModel : ObservableObject
     private string _currentPageTitle = "Vue d’ensemble";
     private string _currentPageDescription = "L’essentiel de votre sécurité, réuni au même endroit.";
     private bool _isDarkMode = true;
+    private readonly AntivirusViewModel _antivirusViewModel;
 
     public DesktopSession Session { get; } = new();
     private readonly DashboardView _dashboard;
@@ -32,7 +33,6 @@ public class MainViewModel : ObservableObject
     private readonly MaintenanceView _maintenance;
     private readonly ReportsView _reports;
     private readonly SettingsView _settings;
-    private readonly AIView _ai;
 
     public ObservableCollection<NavigationItem> NavigationItems { get; } =
     [
@@ -40,7 +40,7 @@ public class MainViewModel : ObservableObject
         new("Quarantine", "Quarantaine", "▣"), new("Network", "Réseau", "⌁"),
         new("System", "Système", "▤"), new("Identity", "Comptes", "♙"),
         new("WebProtection", "Protection Web", "◎"), new("Maintenance", "Maintenance", "⌘"),
-        new("AI", "Assistant IA", "✦"), new("Reports", "Rapports", "▥"), new("Settings", "Paramètres", "⚙")
+        new("Reports", "Rapports", "▥"), new("Settings", "Paramètres", "⚙")
     ];
 
     public object? CurrentView { get => _currentView; private set => Set(ref _currentView, value); }
@@ -55,14 +55,14 @@ public class MainViewModel : ObservableObject
     public MainViewModel()
     {
         _dashboard = new DashboardView { DataContext = new DashboardViewModel(Session) };
-        _antivirus = new AntivirusView { DataContext = new AntivirusViewModel(Session) };
+        _antivirusViewModel = new AntivirusViewModel(Session);
+        _antivirus = new AntivirusView { DataContext = _antivirusViewModel };
         _quarantine = new QuarantineView { DataContext = new QuarantineViewModel(Session) };
         _network = new NetworkView { DataContext = new NetworkViewModel() };
         _system = new SystemView { DataContext = new SystemViewModel() };
         _identity = new IdentityView { DataContext = new IdentityViewModel(Session) };
         _web = new WebProtectionView { DataContext = new WebProtectionViewModel(Session) };
         _maintenance = new MaintenanceView { DataContext = new MaintenanceViewModel(Session) };
-        _ai = new AIView { DataContext = new AIViewModel(Session) };
         _reports = new ReportsView { DataContext = new ReportsViewModel(Session) };
         var settingsViewModel = new SettingsViewModel(Session);
         _isDarkMode = settingsViewModel.IsDarkMode;
@@ -99,7 +99,6 @@ public class MainViewModel : ObservableObject
             case "Identity": SetPage(_identity, "Protection des comptes", "Audit local des comptes et des événements disponibles."); break;
             case "WebProtection": SetPage(_web, "Protection Web", "Analyse heuristique locale des URL et téléchargements."); break;
             case "Maintenance": SetPage(_maintenance, "Maintenance", "Diagnostic et nettoyage temporaire avec validation."); break;
-            case "AI": SetPage(_ai, "Assistant IA", "Questions de sécurité et analyses locales avec Ollama."); break;
             case "Reports": SetPage(_reports, "Rapports", "Historique des analyses et export de rapport."); break;
             case "Settings": SetPage(_settings, "Paramètres", "Préférences d’affichage et niveau de protection."); break;
             default: SetPage(_dashboard, "Vue d’ensemble", "L’essentiel de votre sécurité, réuni au même endroit."); break;
@@ -113,4 +112,6 @@ public class MainViewModel : ObservableObject
     {
         CurrentView = view; CurrentPageTitle = title; CurrentPageDescription = description;
     }
+
+    public void Dispose() => _antivirusViewModel.Dispose();
 }

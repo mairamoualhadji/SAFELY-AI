@@ -7,10 +7,16 @@ namespace SafelyAI.Antivirus.SignatureEngine;
 /// <summary>Small local demo signature set. Production deployments should load a maintained, signed database.</summary>
 public sealed class SignatureDatabase
 {
-    private sealed record SignatureEntry(string Sha256, string Name);
+    private sealed record SignatureEntry(string Sha256, string Name, string? Source = null, DateTime? SeenAtUtc = null);
+    private sealed record SignatureDocument(int SchemaVersion, DateTime? FeedUpdatedAtUtc, List<SignatureEntry> Entries);
     private readonly HashSet<string> _sha256;
     private readonly Dictionary<string, string> _names = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _sources = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, DateTime> _feedSeenAtUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _databasePath;
+    private DateTime? _feedUpdatedAtUtc;
+    private const int FeedRetentionDays = 180;
+    private const int MaxFeedSignatures = 250_000;
     private readonly object _gate = new();
     public SignatureDatabase(IEnumerable<string>? sha256 = null)
     {
@@ -21,7 +27,8 @@ public sealed class SignatureDatabase
         var eicarHash = Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(eicarTestPattern)));
         _sha256.Add(eicarHash);
         _names[eicarHash] = "Signature de test EICAR";
-        foreach (var hash in _sha256) _names.TryAdd(hash, "Signature locale");
+        _sources[eicarHash] = "builtin";
+        foreach (var hash in _sha256) { _names.TryAdd(hash, "Signature locale"); _sources.TryAdd(hash, "local"); }
         Load();
     }
     public bool TryMatch(string sha256, out string name)
@@ -36,23 +43,109 @@ public sealed class SignatureDatabase
         {
             _sha256.Add(sha256);
             _names[sha256] = name.Trim();
+            _sources[sha256] = "local";
+            _feedSeenAtUtc.Remove(sha256);
             Save();
         }
     }
 
+    public int MergeMalwareBazaarFeed(IEnumerable<string> sha256Hashes)
+    {
+        return MergeMalwareBazaarFeed(sha256Hashes, DateTime.UtcNow);
+    }
+
     public IReadOnlyDictionary<string, string> Entries { get { lock (_gate) return new Dictionary<string, string>(_names, StringComparer.OrdinalIgnoreCase); } }
+    public DateTime? MalwareBazaarUpdatedAtUtc { get { lock (_gate) return _feedUpdatedAtUtc; } }
+
+    public int MergeMalwareBazaarFeed(IEnumerable<string> sha256Hashes, DateTime updatedAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(sha256Hashes);
+        if (updatedAtUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("L’horodatage du flux doit être en UTC.", nameof(updatedAtUtc));
+        var validated = sha256Hashes.Where(hash => hash is not null && hash.Length == 64 && hash.All(Uri.IsHexDigit))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(100_001).ToArray();
+        if (validated.Length == 0) throw new InvalidDataException("Le flux ne contient aucune empreinte SHA-256 valide; la base existante a été conservée.");
+        if (validated.Length > 100_000) throw new InvalidDataException("Le flux dépasse la limite de 100 000 empreintes.");
+
+        lock (_gate)
+        {
+            var previousHashes = new HashSet<string>(_sha256, StringComparer.OrdinalIgnoreCase);
+            var previousNames = new Dictionary<string, string>(_names, StringComparer.OrdinalIgnoreCase);
+            var previousSources = new Dictionary<string, string>(_sources, StringComparer.OrdinalIgnoreCase);
+            var previousSeenAt = new Dictionary<string, DateTime>(_feedSeenAtUtc, StringComparer.OrdinalIgnoreCase);
+            var previousUpdatedAt = _feedUpdatedAtUtc;
+            try
+            {
+                foreach (var hash in validated)
+                {
+                    if (_sources.TryGetValue(hash, out var existingSource) && existingSource is "local" or "builtin") continue;
+                    _sha256.Add(hash);
+                    _names[hash] = "MalwareBazaar · menace référencée (SHA-256)";
+                    _sources[hash] = "malwarebazaar";
+                    _feedSeenAtUtc[hash] = updatedAtUtc;
+                }
+
+                var oldestRetainedAt = updatedAtUtc.AddDays(-FeedRetentionDays);
+                foreach (var expired in _feedSeenAtUtc.Where(pair => pair.Value < oldestRetainedAt).Select(pair => pair.Key).ToArray())
+                    RemoveFeedEntry(expired);
+
+                if (_feedSeenAtUtc.Count > MaxFeedSignatures)
+                {
+                    foreach (var oldest in _feedSeenAtUtc.OrderBy(pair => pair.Value)
+                                 .Take(_feedSeenAtUtc.Count - MaxFeedSignatures).Select(pair => pair.Key).ToArray())
+                        RemoveFeedEntry(oldest);
+                }
+
+                _feedUpdatedAtUtc = updatedAtUtc;
+                Save();
+                return _feedSeenAtUtc.Count;
+            }
+            catch
+            {
+                _sha256.Clear(); _sha256.UnionWith(previousHashes);
+                _names.Clear(); foreach (var pair in previousNames) _names[pair.Key] = pair.Value;
+                _sources.Clear(); foreach (var pair in previousSources) _sources[pair.Key] = pair.Value;
+                _feedSeenAtUtc.Clear(); foreach (var pair in previousSeenAt) _feedSeenAtUtc[pair.Key] = pair.Value;
+                _feedUpdatedAtUtc = previousUpdatedAt;
+                throw;
+            }
+        }
+    }
 
     private void Load()
     {
         try
         {
             if (!File.Exists(_databasePath)) return;
-            var entries = JsonSerializer.Deserialize<List<SignatureEntry>>(File.ReadAllText(_databasePath)) ?? [];
+            using var document = JsonDocument.Parse(File.ReadAllText(_databasePath), new JsonDocumentOptions { MaxDepth = 8 });
+            List<SignatureEntry> entries;
+            if (document.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                // Migrate the original list-only schema without losing user signatures.
+                entries = JsonSerializer.Deserialize<List<SignatureEntry>>(document.RootElement.GetRawText()) ?? [];
+            }
+            else if (document.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var saved = JsonSerializer.Deserialize<SignatureDocument>(document.RootElement.GetRawText());
+                if (saved is null || saved.SchemaVersion is not (1 or 2) || saved.Entries is null) return;
+                entries = saved.Entries;
+                _feedUpdatedAtUtc = saved.FeedUpdatedAtUtc is { Kind: DateTimeKind.Utc } updated ? updated : null;
+            }
+            else return;
+
             foreach (var item in entries)
-                if (item.Sha256.Length == 64 && item.Sha256.All(Uri.IsHexDigit) && !string.IsNullOrWhiteSpace(item.Name))
-                { _sha256.Add(item.Sha256); _names[item.Sha256] = item.Name; }
+                if (item.Sha256 is { Length: 64 } && item.Sha256.All(Uri.IsHexDigit) && !string.IsNullOrWhiteSpace(item.Name))
+                {
+                    _sha256.Add(item.Sha256);
+                    _names[item.Sha256] = item.Name;
+                    _sources[item.Sha256] = item.Source is "builtin" or "malwarebazaar" ? item.Source : "local";
+                    if (_sources[item.Sha256] == "malwarebazaar")
+                    {
+                        var seenAt = item.SeenAtUtc is { Kind: DateTimeKind.Utc } storedAt ? storedAt : _feedUpdatedAtUtc;
+                        if (seenAt is { } timestamp) _feedSeenAtUtc[item.Sha256] = timestamp;
+                    }
+                }
         }
-        catch (JsonException) { /* Ignore a malformed local database; the EICAR test signature remains available. */ }
+        catch (JsonException) { /* Ignore malformed local state; the built-in EICAR test signature remains available. */ }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -61,7 +154,18 @@ public sealed class SignatureDatabase
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_databasePath)!);
         var temporary = _databasePath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(_names.Select(x => new SignatureEntry(x.Key, x.Value)), new JsonSerializerOptions { WriteIndented = true }));
+        var saved = new SignatureDocument(2, _feedUpdatedAtUtc,
+            _names.Select(x => new SignatureEntry(x.Key, x.Value, _sources.GetValueOrDefault(x.Key, "local"), _feedSeenAtUtc.GetValueOrDefault(x.Key))).ToList());
+        File.WriteAllText(temporary, JsonSerializer.Serialize(saved, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(temporary, _databasePath, true);
+    }
+
+    private void RemoveFeedEntry(string hash)
+    {
+        _feedSeenAtUtc.Remove(hash);
+        if (_sources.GetValueOrDefault(hash) != "malwarebazaar") return;
+        _sources.Remove(hash);
+        _names.Remove(hash);
+        _sha256.Remove(hash);
     }
 }

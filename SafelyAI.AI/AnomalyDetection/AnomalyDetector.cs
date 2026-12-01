@@ -1,10 +1,9 @@
 using System.Text.Json;
-
 namespace SafelyAI.AI.AnomalyDetection;
 
+// Apprend les habitudes normales du PC (moyenne et écart-type par mesure) puis signale ce qui s'en écarte.
 public class AnomalyDetector
 {
-    private readonly object _gate = new();
     public class Stat
     {
         public long N { get; set; }
@@ -13,126 +12,30 @@ public class AnomalyDetector
     }
 
     private Dictionary<string, Stat> _stats = new();
-
-    private int _minSamples = 30;
-
-    public int MinSamples
-    {
-        get => _minSamples;
-        set
-        {
-            if (value < 2)
-            {
-                throw new ArgumentOutOfRangeException(nameof(value), "Il faut au moins deux échantillons.");
-            }
-
-            _minSamples = value;
-        }
-    }
+    public int MinSamples { get; set; } = 30;
 
     public void Learn(string metric, double value)
     {
-        ValidateSample(metric, value);
-
-        lock (_gate)
-        {
-            if (!_stats.TryGetValue(metric, out var stat))
-            {
-                _stats[metric] = stat = new Stat();
-            }
-
-            stat.N++;
-            var delta = value - stat.Mean;
-            stat.Mean += delta / stat.N;
-            stat.M2 += delta * (value - stat.Mean);
-        }
+        if (!_stats.TryGetValue(metric, out var s)) _stats[metric] = s = new Stat();
+        s.N++;
+        var delta = value - s.Mean;
+        s.Mean += delta / s.N;
+        s.M2 += delta * (value - s.Mean);
     }
 
     public bool IsAnomaly(string metric, double value, double threshold = 3.0)
     {
-        ValidateSample(metric, value);
-        if (threshold <= 0 || double.IsNaN(threshold) || double.IsInfinity(threshold))
-        {
-            throw new ArgumentOutOfRangeException(nameof(threshold));
-        }
-
-        lock (_gate)
-        {
-            if (!_stats.TryGetValue(metric, out var stat) || stat.N < MinSamples)
-            {
-                return false;
-            }
-
-            var standardDeviation = Math.Sqrt(stat.M2 / (stat.N - 1));
-            standardDeviation = Math.Max(standardDeviation, Math.Abs(stat.Mean) * 0.05 + 0.01);
-            return Math.Abs(value - stat.Mean) / standardDeviation > threshold;
-        }
+        if (!_stats.TryGetValue(metric, out var s) || s.N < MinSamples) return false; // pas assez de données
+        var sd = Math.Sqrt(s.M2 / (s.N - 1));
+        sd = Math.Max(sd, Math.Abs(s.Mean) * 0.05 + 0.01);
+        return Math.Abs(value - s.Mean) / sd > threshold;
     }
 
-    public IReadOnlyDictionary<string, Stat> Snapshot()
-    {
-        lock (_gate)
-        {
-            return _stats.ToDictionary(
-                pair => pair.Key,
-                pair => new Stat { N = pair.Value.N, Mean = pair.Value.Mean, M2 = pair.Value.M2 });
-        }
-    }
-
-    public void Save(string path)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        var fullPath = Path.GetFullPath(path);
-        var directory = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var temporaryPath = fullPath + ".tmp";
-        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(Snapshot()));
-        File.Move(temporaryPath, fullPath, true);
-    }
+    public void Save(string path) => File.WriteAllText(path, JsonSerializer.Serialize(_stats));
 
     public void Load(string path)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        if (!File.Exists(path))
-        {
-            return;
-        }
-
-        try
-        {
-            var loaded = JsonSerializer.Deserialize<Dictionary<string, Stat>>(File.ReadAllText(path)) ?? new();
-            lock (_gate)
-            {
-                _stats = loaded;
-            }
-        }
-        catch (JsonException)
-        {
-            lock (_gate)
-            {
-                _stats = new();
-            }
-        }
-    }
-
-    public void Reset()
-    {
-        lock (_gate)
-        {
-            _stats = new();
-        }
-    }
-
-    private static void ValidateSample(string metric, double value)
-    {
-        ArgumentException.ThrowIfNullOrWhiteSpace(metric);
-        if (double.IsNaN(value) || double.IsInfinity(value))
-        {
-            throw new ArgumentOutOfRangeException(nameof(value), "La valeur doit être un nombre fini.");
-        }
+        if (!File.Exists(path)) return;
+        _stats = JsonSerializer.Deserialize<Dictionary<string, Stat>>(File.ReadAllText(path)) ?? new();
     }
 }

@@ -3,34 +3,21 @@ using System.Text.Json.Serialization;
 
 namespace SafelyAI.AI.OllamaClient;
 
-public class OllamaService
+public class OllamaService : IDisposable
 {
     private readonly HttpClient _http;
 
     public string Model { get; set; }
 
-    public OllamaService(string model = "qwen2.5:7b", string baseUrl = "http://localhost:11434")
+    public OllamaService(string model = "llama3.2", string baseUrl = "http://localhost:11434")
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(baseUrl);
-        _http = new HttpClient
-        {
-            BaseAddress = new Uri(baseUrl, UriKind.Absolute),
-            Timeout = TimeSpan.FromMinutes(2)
-        };
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttp || !uri.IsLoopback)
+            throw new ArgumentException("Le modèle local doit être servi par une adresse HTTP de boucle locale.", nameof(baseUrl));
+        _http = new HttpClient { BaseAddress = uri, Timeout = TimeSpan.FromSeconds(45) };
         Model = model;
     }
 
-    public OllamaService(HttpClient httpClient, string model = "qwen2.5:7b")
-    {
-        _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
-        if (_http.BaseAddress is null)
-        {
-            throw new ArgumentException("L'HttpClient doit avoir une BaseAddress.", nameof(httpClient));
-        }
-
-        Model = model;
-    }
-
+    // Vérifie qu'Ollama tourne sur le PC (fonctionne hors ligne).
     public async Task<bool> IsAvailableAsync(CancellationToken cancellationToken = default)
     {
         try
@@ -38,24 +25,17 @@ public class OllamaService
             var response = await _http.GetAsync("/", cancellationToken);
             return response.IsSuccessStatusCode;
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch
-        {
-            return false;
-        }
+        catch (OperationCanceledException) { throw; }
+        catch { return false; }
     }
 
+    // Envoie une question au modèle local et renvoie sa réponse complète.
     public async Task<string> GenerateAsync(
         string prompt,
         string? system = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
-        ArgumentException.ThrowIfNullOrWhiteSpace(Model);
-
         var request = new GenerateRequest(Model, prompt, system, false);
         var response = await _http.PostAsJsonAsync("/api/generate", request, cancellationToken);
         response.EnsureSuccessStatusCode();
@@ -69,11 +49,8 @@ public class OllamaService
     {
         ArgumentNullException.ThrowIfNull(messages);
         if (messages.Count == 0)
-        {
             throw new ArgumentException("La conversation doit contenir au moins un message.", nameof(messages));
-        }
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(Model);
         var request = new ChatRequest(Model, messages, false);
         var response = await _http.PostAsJsonAsync("/api/chat", request, cancellationToken);
         response.EnsureSuccessStatusCode();
@@ -88,15 +65,11 @@ public class OllamaService
             var data = await _http.GetFromJsonAsync<VersionResponse>("/api/version", cancellationToken);
             return data?.Version;
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
+        catch (OperationCanceledException) { throw; }
+        catch { return null; }
     }
+
+    public void Dispose() => _http.Dispose();
 
     public sealed record ChatMessage(
         [property: JsonPropertyName("role")] string Role,

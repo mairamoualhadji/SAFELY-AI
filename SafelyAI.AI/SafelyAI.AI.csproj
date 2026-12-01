@@ -6,8 +6,8 @@
     <RootNamespace>SafelyAI.AI</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\SafelyAI.Core\SafelyAI.Core.csproj" />
-    <ProjectReference Include="..\SafelyAI.Network\SafelyAI.Network.csproj" />
-    <ProjectReference Include="..\SafelyAI.SystemMonitor\SafelyAI.SystemMonitor.csproj" />
+    <ProjectReference Include="..\\SafelyAI.Core\\SafelyAI.Core.csproj" />
+    <ProjectReference Include="..\\SafelyAI.Network\\SafelyAI.Network.csproj" />
+    <ProjectReference Include="..\\SafelyAI.SystemMonitor\\SafelyAI.SystemMonitor.csproj" />
   </ItemGroup>
 </Project>

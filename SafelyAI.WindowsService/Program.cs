@@ -43,6 +43,7 @@ builder.Services.AddSingleton<RegistryMonitor>();
 builder.Services.AddSingleton<StartupMonitor>();
 builder.Services.AddSingleton<HardwareMonitor>();
 builder.Services.AddHostedService<SecurityMonitoringWorker>();
+builder.Services.AddHostedService<MinifilterEventWorker>();
 
 var host = builder.Build();
 
