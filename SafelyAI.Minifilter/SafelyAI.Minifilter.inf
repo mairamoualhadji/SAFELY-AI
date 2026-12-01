@@ -1,0 +1,52 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = ActivityMonitor
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider    = %ProviderName%
+DriverVer   = 11/30/2026,0.1.0.0
+CatalogFile = SafelyAI.Minifilter.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskId%,,,
+
+[SourceDisksFiles]
+SafelyAIMinifilter.sys = 1,,
+
+[DefaultInstall.NTamd64]
+OptionDesc = %ServiceDescription%
+CopyFiles  = DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = %ServiceName%,,ServiceInstall
+
+[DestinationDirs]
+DriverFiles = 13
+
+[DriverFiles]
+SafelyAIMinifilter.sys
+
+[ServiceInstall]
+DisplayName    = %ServiceDescription%
+Description    = %ServiceDescription%
+ServiceBinary  = %13%\SafelyAIMinifilter.sys
+Dependencies   = FltMgr
+ServiceType    = 2
+StartType      = 3
+ErrorControl   = 1
+LoadOrderGroup = "FSFilter Activity Monitor"
+AddReg         = ServiceRegistry
+
+[ServiceRegistry]
+HKR,"Parameters\Instances","DefaultInstance",0x00000000,%InstanceName%
+HKR,"Parameters\Instances\%InstanceName%","Altitude",0x00000000,%TestAltitude%
+HKR,"Parameters\Instances\%InstanceName%","Flags",0x00010001,0
+
+[Strings]
+ProviderName       = "SAFELY AI (development only)"
+ServiceName        = "SafelyAIMinifilter"
+ServiceDescription = "SAFELY AI audit-only file minifilter (development build)"
+InstanceName       = "Safely AI Audit Instance"
+DiskId             = "SAFELY AI development driver package"
+; VM-only placeholder. Obtain a Microsoft-assigned altitude before any product deployment.
+TestAltitude       = "385250"

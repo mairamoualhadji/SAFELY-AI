@@ -1,5 +1,6 @@
 using System.Text;
 using System.IO;
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using SafelyAI.Antivirus.FileScanner;
 using SafelyAI.Antivirus.Quarantine;
@@ -58,6 +59,7 @@ public sealed class BackgroundProtectionRunner
             SingleReader = true,
             SingleWriter = false
         });
+        var overflowedDirectories = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var monitor in monitors)
         {
@@ -65,7 +67,10 @@ public sealed class BackgroundProtectionRunner
             monitor.DownloadReady += (_, item) =>
             {
                 if (!scanQueue.Writer.TryWrite(item))
-                    WriteLog("ERROR", $"File d’analyse pleine; fichier non traité automatiquement : {item.Path}. Relancez une analyse locale du dossier.");
+                {
+                    if (overflowedDirectories.TryAdd(monitor.DirectoryPath, 0))
+                        WriteLog("WARN", $"File d’analyse pleine; resynchronisation du dossier planifiée : {monitor.DirectoryPath}.");
+                }
             };
         }
         Task? scanWorker = null;
@@ -191,13 +196,63 @@ public sealed class BackgroundProtectionRunner
         {
             const int batchSize = 32;
             var batch = new List<DownloadReadyEventArgs>(batchSize);
-            while (await reader.WaitToReadAsync(token))
+            while (true)
             {
+                token.ThrowIfCancellationRequested();
                 batch.Clear();
                 while (batch.Count < batchSize && reader.TryRead(out var item))
                     batch.Add(item);
                 if (batch.Count > 0)
+                {
                     await ScanBatchAndRespondAsync(batch);
+                    continue;
+                }
+
+                var directory = overflowedDirectories.Keys.FirstOrDefault();
+                if (directory is not null && overflowedDirectories.TryRemove(directory, out _))
+                {
+                    await ReconcileOverflowedDirectoryAsync(directory, token);
+                    continue;
+                }
+
+                // Poll as well as waiting on the channel: an overflow can be reported just as
+                // the reader drains the last queued item, leaving no channel write to wake it.
+                var readable = reader.WaitToReadAsync(token).AsTask();
+                var poll = Task.Delay(TimeSpan.FromSeconds(1), token);
+                if (await Task.WhenAny(readable, poll) == readable && !await readable)
+                    return;
+            }
+        }
+
+        async Task ReconcileOverflowedDirectoryAsync(string directory, CancellationToken token)
+        {
+            const int batchSize = 32;
+            var batch = new List<DownloadReadyEventArgs>(batchSize);
+            var queued = 0;
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!File.Exists(path)) continue;
+                    batch.Add(new(path, DateTime.Now, IsReconciliation: true));
+                    queued++;
+                    if (batch.Count < batchSize) continue;
+                    await ScanBatchAndRespondAsync(batch);
+                    batch.Clear();
+                }
+
+                if (batch.Count > 0)
+                    await ScanBatchAndRespondAsync(batch);
+                WriteLog("INFO", $"Resynchronisation après saturation terminée pour {directory} : {queued:N0} fichier(s) présent(s) recontrôlé(s).");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                WriteLog("ERROR", $"Resynchronisation après saturation impossible pour {directory} : {exception.Message}");
             }
         }
     }

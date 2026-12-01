@@ -149,20 +149,19 @@ public sealed class ClamAvScanEngine
 
     private static string? FindSignatureDatabase(string executable)
     {
-        var executableDirectory = Path.GetDirectoryName(executable);
-        if (string.IsNullOrWhiteSpace(executableDirectory)) return null;
-
-        var candidates = new[]
+        foreach (var directory in ClamAvPaths.GetDatabaseDirectories(executable))
         {
-            Path.Combine(executableDirectory, "database"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafelyAI", "ClamAV", "database"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ClamAV", "database"),
-            @"C:\ClamAV\db"
-        };
-
-        return candidates.FirstOrDefault(directory => Directory.Exists(directory)
-            && Directory.EnumerateFiles(directory, "*.cvd", SearchOption.TopDirectoryOnly)
-                .Concat(Directory.EnumerateFiles(directory, "*.cld", SearchOption.TopDirectoryOnly)).Any());
+            if (!Directory.Exists(directory)) continue;
+            try
+            {
+                if (Directory.EnumerateFiles(directory, "*.cvd", SearchOption.TopDirectoryOnly)
+                    .Concat(Directory.EnumerateFiles(directory, "*.cld", SearchOption.TopDirectoryOnly)).Any())
+                    return directory;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return null;
     }
 
     private static async Task<bool> ReadDetectionsAsync(

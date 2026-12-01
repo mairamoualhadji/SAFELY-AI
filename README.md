@@ -26,7 +26,8 @@ La base intégrée contient uniquement la signature de test EICAR et les emprein
 1. Stabiliser l’application et son intégration avec Microsoft Defender; les analyses Defender restent déclenchées à la demande.
 2. Remplacer les indicateurs communautaires non signés par un flux de règles signé, versionné, anti-rollback et maintenu pour un produit antivirus.
 3. Étendre la surveillance actuelle, limitée au premier niveau des dossiers utilisateur en mode utilisateur, et valider la réponse sur une matrice Windows sans désactiver Defender.
-4. Pour devenir un antivirus autonome, développer ou intégrer un moteur maintenu et un composant noyau signé pour l’interception des fichiers. Cela exige une chaîne de signature et de distribution Windows ainsi qu’une validation dédiée; les fonctions actuelles ne la remplacent pas.
+4. **Minifiltre en cours :** un premier pilote x64 audit seulement observe les créations de fichiers réussies et transmet des événements best-effort au service Windows. Il a été compilé et son paquet INF validé avec Inf2Cat, mais il n’a pas été chargé ou testé dans une VM. Pour reconstruire, exécuter `powershell -ExecutionPolicy Bypass -File scripts\Build-Minifilter.ps1 -Configuration Debug`. Les limites et essais restants figurent dans [`SafelyAI.Minifilter/README.md`](SafelyAI.Minifilter/README.md). Ce pilote n’intercepte ni ne bloque les fichiers.
+5. Après l’interception, compléter le moteur maintenu, les règles/signatures signées anti-retour-arrière, la distribution des mises à jour et les tests HLK/WHCP ou autres validations adaptées avant de parler d’antivirus autonome.
 
 ## Données locales
 

@@ -27,12 +27,8 @@ public sealed class ClamAvSignatureUpdater
         if (!File.Exists(freshclam))
             return new(false, false, "FreshClam est indisponible; aucune mise à jour de signatures n’a été effectuée.");
 
-        var repositoryDownloads = Path.Combine("artifacts", "downloads") + Path.DirectorySeparatorChar;
-        var isRepositoryPackage = executableDirectory.Contains(repositoryDownloads, StringComparison.OrdinalIgnoreCase);
-        var dataRoot = isRepositoryPackage
-            ? executableDirectory
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SafelyAI", "ClamAV");
-        var databaseDirectory = Path.Combine(dataRoot, "database");
+        var databaseDirectory = ClamAvPaths.GetManagedDatabaseDirectory(scanner);
+        var dataRoot = Path.GetDirectoryName(databaseDirectory)!;
         var configPath = Path.Combine(dataRoot, "freshclam.conf");
         Directory.CreateDirectory(databaseDirectory);
         await UpdateLock.WaitAsync(cancellationToken);
@@ -53,7 +49,10 @@ public sealed class ClamAvSignatureUpdater
                 .Select(File.GetLastWriteTimeUtc)
                 .DefaultIfEmpty(DateTime.MinValue)
                 .Max();
-            if (DateTime.UtcNow - newestDatabase < UpdateInterval)
+            var databaseAge = DateTime.UtcNow - newestDatabase;
+            if (newestDatabase != DateTime.MinValue
+                && databaseAge >= TimeSpan.Zero
+                && databaseAge < UpdateInterval)
                 return new(true, false, "Base ClamAV locale présente et vérifiée au cours des dernières 6 heures.");
 
             var escapedDatabaseDirectory = databaseDirectory.Replace("\\", "\\\\", StringComparison.Ordinal);
