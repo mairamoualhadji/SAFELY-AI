@@ -137,6 +137,13 @@ public sealed class AntivirusViewModel : ObservableObject
             if (e.PropertyName == nameof(DesktopSession.IsDownloadMonitoring)) OnPropertyChanged(nameof(DownloadMonitorLabel));
             if (e.PropertyName == nameof(DesktopSession.IsFolderMonitoring)) OnPropertyChanged(nameof(FolderMonitorLabel));
         };
+        Session.UsbDriveListChanged += (_, _) =>
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher is null) return;
+            if (dispatcher.CheckAccess()) RefreshUsbDrives();
+            else _ = dispatcher.InvokeAsync(RefreshUsbDrives);
+        };
         try
         {
             if (SafelyAI.Antivirus.SignatureEngine.WindowsCredentialStore.HasApiKey())

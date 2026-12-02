@@ -29,6 +29,10 @@ public sealed class DesktopSession : ObservableObject
     private readonly DefenderScanHistoryStore _defenderScanHistoryStore = new();
     private readonly ThreatHistoryStore _threatHistoryStore = new();
     private readonly FileChangeHistoryStore _fileChangeHistoryStore = new();
+    private readonly RemovableDriveMonitor _removableDriveMonitor = new();
+    private readonly Queue<string> _pendingUsbScans = new();
+    private readonly HashSet<string> _queuedUsbScans = new(StringComparer.OrdinalIgnoreCase);
+    private bool _isProcessingUsbScans;
     private DownloadMonitor? _downloadMonitor;
     private FileBehaviorMonitor? _fileBehaviorMonitor;
     private CancellationTokenSource? _scanCancellation;
@@ -52,6 +56,9 @@ public sealed class DesktopSession : ObservableObject
     private bool _isDownloadMonitoring;
     private bool _isFolderMonitoring;
     private bool _activityPersistenceWarningShown;
+    private string _usbProtectionStatus = "Détection automatique des clés USB active tant que SAFELY AI est ouvert.";
+    public string UsbProtectionStatus { get => _usbProtectionStatus; private set => Set(ref _usbProtectionStatus, value); }
+    public event EventHandler? UsbDriveListChanged;
     public bool IsDownloadMonitoring { get => _isDownloadMonitoring; private set => Set(ref _isDownloadMonitoring, value); }
     public bool IsFolderMonitoring { get => _isFolderMonitoring; private set => Set(ref _isFolderMonitoring, value); }
     public string MonitoredFolder { get; private set; } = "Aucun dossier surveillé";
@@ -84,6 +91,8 @@ public sealed class DesktopSession : ObservableObject
 
     public DesktopSession()
     {
+        _removableDriveMonitor.DriveInserted += (_, e) => DispatchToUi(() => QueueUsbScan(e.RootPath));
+        _removableDriveMonitor.DriveListChanged += (_, _) => DispatchToUi(() => UsbDriveListChanged?.Invoke(this, EventArgs.Empty));
         Notifications.CollectionChanged += (_, _) => OnPropertyChanged(nameof(NotificationCount));
         RefreshQuarantine();
         RefreshBackups();
@@ -127,7 +136,10 @@ public sealed class DesktopSession : ObservableObject
     public Task<bool> IsAIModelInstalledAsync(CancellationToken cancellationToken = default) =>
         AI.Models.IsModelInstalledAsync(AI.Options.Model, cancellationToken);
 
-    public async Task<ScanHistoryEntry?> RunScanAsync(ScanType type, string? path = null)
+    public async Task<ScanHistoryEntry?> RunScanAsync(
+        ScanType type,
+        string? path = null,
+        bool isolateConfirmedUsbFindings = false)
     {
         if (IsScanRunning) return null;
         _scanCancellation = new CancellationTokenSource();
@@ -146,6 +158,8 @@ public sealed class DesktopSession : ObservableObject
             });
             var result = await _scanner.RunAsync(type, path, progress, _scanCancellation.Token);
             AddFindings(result.Threats);
+            if (type == ScanType.Usb && isolateConfirmedUsbFindings)
+                await IsolateConfirmedUsbFindingsAsync(result.Threats, result.FilesScanned, result.SkippedFiles, _scanCancellation.Token);
             var entry = new ScanHistoryEntry(ScanLabel(type), ScanScope, result.FilesScanned, result.ThreatsFound, result.FinishedAt);
             ScanHistory.Insert(0, entry);
             try { _scanHistoryStore.Append(new(entry.Type, entry.Scope, result.FilesScanned, result.ThreatsFound, result.SkippedFiles, result.BytesScanned, result.FinishedAt)); } catch { }
@@ -178,6 +192,121 @@ public sealed class DesktopSession : ObservableObject
             _scanCancellation?.Dispose();
             _scanCancellation = null;
         }
+    }
+
+    private async Task IsolateConfirmedUsbFindingsAsync(
+        IReadOnlyList<FileThreat> findings,
+        int filesScanned,
+        int filesSkipped,
+        CancellationToken cancellationToken)
+    {
+        var confirmed = findings.Where(item => item.Severity == FileThreatSeverity.High).ToArray();
+        var heuristics = findings.Count(item => item.Severity == FileThreatSeverity.Medium);
+        var isolated = 0;
+        var isolationFailures = 0;
+
+        foreach (var finding in confirmed)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                // Quarantine is reversible and verifies that the file still matches the scanned hash.
+                await Task.Run(() => _quarantine.Quarantine(finding.Path, finding.Sha256), cancellationToken);
+                SetThreatStatus(finding.Sha256, finding.Path, "En quarantaine");
+                RefreshQuarantine();
+                isolated++;
+                AddActivity("USB", "Fichier confirmé déplacé en quarantaine", finding.Path);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception exception)
+            {
+                isolationFailures++;
+                AddNotification("Fichier détecté, isolement impossible", $"{finding.Path} · {exception.Message}", "Avertissement");
+            }
+        }
+
+        if (findings.Count == 0)
+        {
+            UsbProtectionStatus = $"Analyse USB terminée : aucune menace détectée parmi {filesScanned:N0} fichier(s) analysé(s); aucun fichier n’a été modifié." +
+                                  (filesSkipped > 0 ? $" {filesSkipped:N0} élément(s) n’ont pas pu être analysés." : string.Empty);
+            AddNotification("Analyse USB terminée", UsbProtectionStatus, filesSkipped > 0 ? "Avertissement" : "Information");
+            return;
+        }
+
+        var summary = $"Analyse USB terminée : {isolated} fichier(s) confirmé(s) placé(s) dans la quarantaine réversible.";
+        if (isolationFailures > 0) summary += $" Échec d’isolement pour {isolationFailures} fichier(s); vérifiez les alertes.";
+        if (heuristics > 0) summary += $" {heuristics} alerte(s) heuristique(s) restent sur la clé pour vérification manuelle.";
+        if (filesSkipped > 0) summary += $" {filesSkipped:N0} élément(s) n’ont pas pu être analysés.";
+        UsbProtectionStatus = summary;
+        AddNotification("Menaces trouvées sur la clé USB", summary, "Avertissement");
+    }
+
+    private void QueueUsbScan(string rootPath)
+    {
+        string fullRoot;
+        try { fullRoot = Path.GetFullPath(rootPath); }
+        catch (Exception exception)
+        {
+            AddNotification("Clé USB détectée", $"Chemin invalide : {exception.Message}", "Avertissement");
+            return;
+        }
+
+        if (!_queuedUsbScans.Add(fullRoot)) return;
+        _pendingUsbScans.Enqueue(fullRoot);
+        UsbProtectionStatus = $"Clé USB détectée ({fullRoot}); analyse automatique en attente.";
+        AddNotification("Clé USB détectée", $"SAFELY AI va analyser {fullRoot} en lecture seule. Les fichiers sains ne seront pas modifiés.", "Information");
+        _ = ProcessPendingUsbScansAsync();
+    }
+
+    private async Task ProcessPendingUsbScansAsync()
+    {
+        if (_isProcessingUsbScans) return;
+        _isProcessingUsbScans = true;
+        try
+        {
+            while (_pendingUsbScans.Count > 0)
+            {
+                var rootPath = _pendingUsbScans.Dequeue();
+                try
+                {
+                    while (IsScanRunning)
+                        await Task.Delay(300);
+
+                    var scanner = new RemovableDriveScanner(new FileScannerService());
+                    if (!scanner.GetReadyDrives().Contains(rootPath, StringComparer.OrdinalIgnoreCase))
+                    {
+                        UsbProtectionStatus = $"La clé USB {rootPath} a été retirée avant le début de l’analyse.";
+                        AddNotification("Analyse USB non démarrée", UsbProtectionStatus, "Avertissement");
+                        continue;
+                    }
+
+                    UsbProtectionStatus = $"Analyse automatique en cours sur {rootPath}. Les fichiers sont lus; les alertes confirmées seront isolées de façon réversible.";
+                    await RunScanAsync(ScanType.Usb, rootPath, isolateConfirmedUsbFindings: true);
+                }
+                catch (Exception exception)
+                {
+                    UsbProtectionStatus = $"Impossible de terminer l’analyse de {rootPath} : {exception.Message}";
+                    AddNotification("Analyse automatique USB impossible", UsbProtectionStatus, "Avertissement");
+                }
+                finally
+                {
+                    _queuedUsbScans.Remove(rootPath);
+                }
+            }
+        }
+        finally
+        {
+            _isProcessingUsbScans = false;
+            if (_pendingUsbScans.Count > 0) _ = ProcessPendingUsbScansAsync();
+        }
+    }
+
+    private static void DispatchToUi(Action action)
+    {
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher is null) return;
+        if (dispatcher.CheckAccess()) action();
+        else _ = dispatcher.InvokeAsync(action);
     }
 
     public void CancelScan() => _scanCancellation?.Cancel();
@@ -448,6 +577,7 @@ public sealed class DesktopSession : ObservableObject
 
     public void Dispose()
     {
+        _removableDriveMonitor.Dispose();
         _downloadMonitor?.Dispose(); _fileBehaviorMonitor?.Dispose();
     }
 }

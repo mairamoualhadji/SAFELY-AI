@@ -34,7 +34,7 @@ public sealed class QuarantineManager
             var hash = Hash(source);
             if (expectedSha256 is not null && !StringComparer.OrdinalIgnoreCase.Equals(hash, expectedSha256))
                 throw new InvalidDataException("Le fichier a changé depuis l’analyse. Relancez une analyse avant de le mettre en quarantaine.");
-            File.Move(source, target);
+            MoveVerified(source, target);
             try
             {
                 var isolatedHash = Hash(target);
@@ -45,7 +45,19 @@ public sealed class QuarantineManager
             }
             catch
             {
-                if (File.Exists(target) && !File.Exists(source)) File.Move(target, source);
+                if (File.Exists(target))
+                {
+                    if (!File.Exists(source))
+                    {
+                        try { MoveVerified(target, source); }
+                        catch { /* Preserve the quarantined copy if rollback cannot complete. */ }
+                    }
+                    else
+                    {
+                        try { File.Delete(target); }
+                        catch { /* Keep the untracked copy recoverable instead of discarding it. */ }
+                    }
+                }
                 throw;
             }
         }
@@ -60,7 +72,22 @@ public sealed class QuarantineManager
             var directory = Path.GetDirectoryName(item.OriginalPath)!; Directory.CreateDirectory(directory);
             var destination = item.OriginalPath;
             if (File.Exists(destination)) destination = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(destination)}-restaure-{DateTime.Now:yyyyMMddHHmmss}{Path.GetExtension(destination)}");
-            File.Move(storedPath, destination); items.Remove(item); WriteManifest(items); return destination;
+            MoveVerified(storedPath, destination);
+            if (!StringComparer.OrdinalIgnoreCase.Equals(Hash(destination), item.Sha256))
+            {
+                try { MoveVerified(destination, storedPath); }
+                catch { /* Keep the unexpected restored copy if rollback cannot complete. */ }
+                throw new InvalidDataException("L’empreinte du fichier restauré ne correspond pas à l’original; la quarantaine est conservée.");
+            }
+            items.Remove(item);
+            try { WriteManifest(items); }
+            catch
+            {
+                try { MoveVerified(destination, storedPath); }
+                catch { /* Preserve the restored copy if rollback cannot complete. */ }
+                throw;
+            }
+            return destination;
         }
     }
     public void DeletePermanently(string id)
@@ -85,5 +112,37 @@ public sealed class QuarantineManager
         if (!StringComparer.OrdinalIgnoreCase.Equals(expected, Path.GetFullPath(item.StoredPath))) throw new InvalidDataException("Le chemin de quarantaine ne correspond pas à son identifiant.");
         return expected;
     }
+
+    /// <summary>Moves between volumes by copying, verifying both hashes, and only then removing the source.</summary>
+    private static void MoveVerified(string source, string destination)
+    {
+        var sourceRoot = Path.GetPathRoot(Path.GetFullPath(source));
+        var destinationRoot = Path.GetPathRoot(Path.GetFullPath(destination));
+        if (StringComparer.OrdinalIgnoreCase.Equals(sourceRoot, destinationRoot))
+        {
+            File.Move(source, destination);
+            return;
+        }
+
+        var sourceHash = Hash(source);
+        File.Copy(source, destination, overwrite: false);
+        try
+        {
+            var copiedHash = Hash(destination);
+            var currentSourceHash = Hash(source);
+            if (!StringComparer.OrdinalIgnoreCase.Equals(sourceHash, copiedHash)
+                || !StringComparer.OrdinalIgnoreCase.Equals(sourceHash, currentSourceHash))
+                throw new InvalidDataException("Le fichier a changé pendant son transfert; la source a été conservée.");
+
+            File.Delete(source);
+        }
+        catch
+        {
+            try { if (File.Exists(destination)) File.Delete(destination); }
+            catch { /* Keep any remaining copy so the user's data is not discarded. */ }
+            throw;
+        }
+    }
+
     private static string Hash(string path) { using var stream = File.OpenRead(path); return Convert.ToHexString(SHA256.HashData(stream)); }
 }
